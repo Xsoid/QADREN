@@ -173,8 +173,10 @@ pub(crate) fn matches_conflict_snapshot(
 ) -> bool {
     !entry.is_directory
         && entry.size == expected.size
-        && entry.object_revision.is_some()
-        && entry.object_revision == expected.object_revision
+        && crate::local_fs::same_object_revision(
+            entry.object_revision.as_deref(),
+            expected.object_revision.as_deref(),
+        )
 }
 
 /// Local metadata revisions contain mtime seconds and nanoseconds. This is

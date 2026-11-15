@@ -142,6 +142,30 @@ pub(crate) fn provider_stable_mtime(seconds: i64, nanoseconds: i64) -> u64 {
     (seconds as f64 + nanoseconds as f64 / 1e9).to_bits()
 }
 
+/// True when two object revisions identify the same version. A Local
+/// revision `local:<dev>:<ino>:<mtime>` is compared without `<dev>`: macOS
+/// gives an SMB share a new device number at each mount, so with `<dev>`
+/// every file looked changed after a remount (found on 2026-11-15). The
+/// root identity check binds the revision to its volume. Other revisions
+/// must be equal.
+pub fn same_object_revision(left: Option<&str>, right: Option<&str>) -> bool {
+    fn without_device(revision: &str) -> Option<(&str, &str)> {
+        let mut fields = revision.splitn(4, ':');
+        (fields.next()? == "local").then_some(())?;
+        let _device = fields.next()?;
+        let inode = fields.next()?;
+        let modified = fields.next()?;
+        Some((inode, modified))
+    }
+    match (left, right) {
+        (Some(left), Some(right)) => match (without_device(left), without_device(right)) {
+            (Some(left), Some(right)) => left == right,
+            _ => left == right,
+        },
+        _ => false,
+    }
+}
+
 /// Exact mtime match, except for a source that the read downloaded, where the
 /// provider's double representation must match.
 #[cfg(unix)]

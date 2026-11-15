@@ -122,8 +122,10 @@ fn matches_confirmed(observed: &ObservedFile, confirmed: &ConfirmedFileVersion) 
             true
         }
         _ => {
-            observed.object_revision.is_some()
-                && observed.object_revision == confirmed.object_revision
+            crate::local_fs::same_object_revision(
+                observed.object_revision.as_deref(),
+                confirmed.object_revision.as_deref(),
+            )
         }
     }
 }
