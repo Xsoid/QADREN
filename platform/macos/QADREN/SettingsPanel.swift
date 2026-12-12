@@ -2926,7 +2926,7 @@ private struct ScenarioSchedulesView: View {
     @State private var timezone = TimeZone.current.identifier
     @State private var everyHours = false
     @State private var intervalHours = 6
-    @State private var daysMask: UInt8 = ScheduleWording.allDays
+    @State private var daysMask: UInt8 = ScheduleDraft.initialDaysMask
     @State private var time = Calendar.current.date(bySettingHour: 3, minute: 0, second: 0, of: Date()) ?? Date()
     @State private var confirmStop = false
     @State private var loginState = LoginHandoff.state

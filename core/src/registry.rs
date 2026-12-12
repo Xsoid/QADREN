@@ -70,7 +70,7 @@ pub enum RegistryError {
 }
 
 /// The Registry schema version that this build writes.
-const SCHEMA_VERSION: i32 = 37;
+const SCHEMA_VERSION: i32 = 38;
 
 /// Trigger steps that keep `scenario_create_batch_counts` equal to a count
 /// of `scenario_create_batch_children` (D-028 rule 3).
@@ -1151,6 +1151,20 @@ impl Registry {
                  COMMIT;",
             )?;
         }
+        if version <= 37 {
+            // A schedule can have already staged jobs. Keep its row as a
+            // local tombstone when the user removes it, so those immutable
+            // job receipts retain their foreign-key reference. Removed rows
+            // are not configuration: they are hidden and never produce a
+            // future slot.
+            db.execute_batch(
+                "BEGIN IMMEDIATE;
+                 ALTER TABLE scenario_schedules ADD COLUMN removed INTEGER NOT NULL DEFAULT 0
+                   CHECK(removed IN (0,1));
+                 PRAGMA user_version = 38;
+                 COMMIT;",
+            )?;
+        }
         Ok(Self { db })
     }
 
@@ -1855,7 +1869,7 @@ impl Registry {
 
     pub fn list_scenario_schedules(&self, scenario_id: &str) -> Result<Vec<ScenarioSchedule>> {
         self.read_schedules(
-            "WHERE ss.scenario_id=?1 ORDER BY ss.kind,ss.hour,ss.minute,ss.id",
+            "WHERE ss.scenario_id=?1 AND ss.removed=0 ORDER BY ss.kind,ss.hour,ss.minute,ss.id",
             Some(scenario_id),
         )
     }
@@ -1918,7 +1932,7 @@ impl Registry {
         let schedules = self.read_schedules(
             "JOIN scenarios s ON s.id=ss.scenario_id
              LEFT JOIN scenario_automation a ON a.scenario_id=s.id
-             WHERE ss.enabled=1 AND s.enabled=1 AND COALESCE(a.locally_paused,0)=0
+             WHERE ss.enabled=1 AND ss.removed=0 AND s.enabled=1 AND COALESCE(a.locally_paused,0)=0
              ORDER BY ss.scenario_id,ss.id",
             None,
         )?;
@@ -2018,7 +2032,7 @@ impl Registry {
                  SELECT ss.id,?2 FROM scenario_schedules ss
                  JOIN scenarios s ON s.id=ss.scenario_id
                  LEFT JOIN scenario_automation a ON a.scenario_id=s.id
-                 WHERE ss.id=?1 AND ss.scenario_id=?3 AND ss.enabled=1 AND s.enabled=1
+                 WHERE ss.id=?1 AND ss.scenario_id=?3 AND ss.enabled=1 AND ss.removed=0 AND s.enabled=1
                    AND COALESCE(a.locally_paused,0)=0",
                 params![
                     occurrence.schedule_id,
@@ -2075,7 +2089,7 @@ impl Registry {
                  ) SELECT ss.id,?2,?3,s.id,s.revision
                    FROM scenario_schedules ss JOIN scenarios s ON s.id=ss.scenario_id
                    LEFT JOIN scenario_automation a ON a.scenario_id=s.id
-                   WHERE ss.id=?1 AND ss.scenario_id=?4 AND ss.enabled=1 AND s.enabled=1
+                   WHERE ss.id=?1 AND ss.scenario_id=?4 AND ss.enabled=1 AND ss.removed=0 AND s.enabled=1
                      AND COALESCE(a.locally_paused,0)=0",
                 params![
                     occurrence.schedule_id,
@@ -2900,7 +2914,7 @@ impl Registry {
             "SELECT so.schedule_id,so.occurrence_key,so.skipped_active_run_id
              FROM schedule_occurrences so
              JOIN scenario_schedules ss ON ss.id=so.schedule_id
-             WHERE ss.scenario_id=?1 AND so.skipped_active_run_id IS NOT NULL
+             WHERE ss.scenario_id=?1 AND ss.removed=0 AND so.skipped_active_run_id IS NOT NULL
              ORDER BY so.rowid DESC LIMIT ?2",
         )?;
         let rows = statement
@@ -3415,7 +3429,7 @@ impl Registry {
         enabled: bool,
     ) -> Result<()> {
         let changed = self.db.execute(
-            "UPDATE scenario_schedules SET enabled=?1 WHERE id=?2 AND scenario_id=?3",
+            "UPDATE scenario_schedules SET enabled=?1 WHERE id=?2 AND scenario_id=?3 AND removed=0",
             params![enabled, schedule_id, scenario_id],
         )?;
         if changed == 1 {
@@ -3425,8 +3439,8 @@ impl Registry {
         }
     }
 
-    /// Removing a schedule changes only future automatic configuration. Its
-    /// occurrence receipts are removed in the same transaction; no Job is
+    /// Removing a schedule changes only future automatic configuration. The
+    /// row stays as a tombstone if a staged Job references it. No Job is
     /// submitted, cancelled, or otherwise modified here.
     pub fn remove_scenario_schedule(&self, scenario_id: &str, schedule_id: &str) -> Result<()> {
         let transaction = rusqlite::Transaction::new_unchecked(
@@ -3435,7 +3449,7 @@ impl Registry {
         )?;
         let exists: Option<String> = transaction
             .query_row(
-                "SELECT id FROM scenario_schedules WHERE id=?1 AND scenario_id=?2",
+                "SELECT id FROM scenario_schedules WHERE id=?1 AND scenario_id=?2 AND removed=0",
                 params![schedule_id, scenario_id],
                 |row| row.get(0),
             )
@@ -3448,7 +3462,7 @@ impl Registry {
             [schedule_id],
         )?;
         transaction.execute(
-            "DELETE FROM scenario_schedules WHERE id=?1 AND scenario_id=?2",
+            "UPDATE scenario_schedules SET removed=1,enabled=0 WHERE id=?1 AND scenario_id=?2 AND removed=0",
             params![schedule_id, scenario_id],
         )?;
         transaction.commit()?;
@@ -5731,6 +5745,39 @@ mod tests {
             db.remove_scenario_schedule(&scenario, &schedule),
             Err(RegistryError::NotFound)
         ));
+    }
+
+    #[test]
+    fn removing_a_schedule_keeps_already_staged_jobs() {
+        let db = Registry::in_memory().unwrap();
+        let left = db.add("local_filesystem", "Left").unwrap();
+        let right = db.add("local_filesystem", "Right").unwrap();
+        let scenario = db
+            .create_scenario(
+                "Documents",
+                &left,
+                "/documents",
+                &right,
+                "/archive",
+                "left_to_right",
+            )
+            .unwrap();
+        let schedule = db
+            .create_scenario_schedule(&scenario, "UTC", 0, 12, 0)
+            .unwrap();
+        let after = DateTime::parse_from_rfc3339("2026-10-18T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let through = DateTime::parse_from_rfc3339("2026-10-20T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(db.stage_due_schedule_occurrences(after, through).unwrap(), 1);
+        assert_eq!(db.pending_schedule_job_outbox().unwrap().len(), 1);
+
+        db.remove_scenario_schedule(&scenario, &schedule).unwrap();
+
+        assert!(db.list_scenario_schedules(&scenario).unwrap().is_empty());
+        assert_eq!(db.pending_schedule_job_outbox().unwrap().len(), 1);
     }
 
     #[test]
