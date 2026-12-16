@@ -27,14 +27,25 @@ An enabled or requested operation may read necessary content without a separate 
 
 ## Commands
 
-Run only the commands relevant to the patch. The standard baseline is:
+Run only the commands relevant to the patch. Select checks from the changed
+behavior, its callers, its safety boundaries, and its regression risk. Do not
+run every project test only because a patch will be committed, pushed, or put
+in a pull request.
+
+For a Core change, the standard check is:
 
 ```bash
 bash scripts/test-core.sh
+```
+
+Build the macOS app when the patch changes the app or its Rust/Swift boundary:
+
+```bash
 bash scripts/build-macos.sh
 ```
 
-Use the relevant `scripts/test-macos-*.sh` command for changed macOS, Worker, storage, schedule, Keychain, or Scenario behavior.
+Use only the relevant `scripts/test-macos-*.sh` commands for changed macOS,
+Worker, storage, schedule, Keychain, or Scenario behavior.
 
 Each native test script sets `QADREN_DATA_ROOT` to its own temporary directory. A test never opens the real data root: an open of the real Registry by a newer build migrates it, and the Worker of the older build then cannot open it.
 
@@ -42,4 +53,26 @@ Each native test script sets `QADREN_DATA_ROOT` to its own temporary directory. 
 
 ## Publication and release evidence
 
-Before commit, push, or PR, run the project-scoped AI Docs Hub pre-publish gate and repeat code and security review for the exact patch fingerprint. Record the base and final SHA, command, environment, result, evidence layer, and untested cases in the applicable GitHub Issue or handoff. Use `PASS`, `FAIL`, `BLOCKED`, or `SKIPPED`. Do not infer unavailable evidence. Evidence from real user storage contains no names, paths, counts, or sizes of user data ([data safety](../policies/data-safety.md)).
+### Patch publication
+
+A commit, push, or pull request publishes a patch. It is not a release. Before
+patch publication, run the project-scoped AI Docs Hub pre-publish gate for the
+exact patch fingerprint. Run code review, security review, and only the tests
+that cover the patch. Do not run the complete project test profile or full
+system end-to-end tests by default.
+
+Expand patch checks when the diff changes a shared contract or has a wider
+verified blast radius. Record the base and final SHA, command, environment,
+result, evidence layer, and untested cases in the applicable GitHub Issue or
+handoff. Use `PASS`, `FAIL`, `BLOCKED`, or `SKIPPED`. Do not infer unavailable
+evidence.
+
+### Release publication
+
+Before a release tag, GitHub Release, deployment, or other distribution, run
+the complete required project test profile. Run the full system end-to-end and
+release validation that apply to the selected release configuration. A patch
+push alone does not require this full profile.
+
+Evidence from real user storage contains no names, paths, counts, or sizes of
+user data ([data safety](../policies/data-safety.md)).

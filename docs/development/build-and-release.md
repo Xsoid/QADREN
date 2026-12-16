@@ -19,7 +19,8 @@ The developer machine needs Rust and Xcode. The user distribution must include i
 ## Release requirements
 
 1. Build the selected release configuration from a fixed commit.
-2. Run the applicable checks in [testing and quality](testing-and-quality.md).
+2. Run the complete required project test profile and the applicable release
+   validation in [testing and quality](testing-and-quality.md).
 3. Verify the bundle on a clean supported macOS installation.
 4. Verify the selected signing, notarization, entitlement, installation, launch, update, and removal paths.
 5. Record release evidence in the applicable GitHub Issue.

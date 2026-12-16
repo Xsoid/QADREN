@@ -55,4 +55,7 @@ Write changed project documentation and external tracker text in English and ASD
 
 Record the SHA and worktree state before changes. Run checks relevant to the patch. `bash scripts/test-core.sh` is the standard Core check. On a supported Mac, run `bash scripts/build-macos.sh` and applicable native checks. Report only checks that ran. Mark unavailable checks as `BLOCKED` or `SKIPPED`.
 
-Before commit, push, or PR, run the project-scoped AI Docs Hub pre-publish gate and repeat code and security review for the exact patch.
+Before commit, push, or PR, run the patch-scoped AI Docs Hub pre-publish gate,
+code review, security review, and only the tests that cover the exact patch.
+Run the complete project and system test profile before release publication or
+deployment, not for a patch push alone.
