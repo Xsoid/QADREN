@@ -1002,7 +1002,8 @@ pub extern "C" fn qadren_scenario_run_state(
                     "id": run.id, "trigger": run.trigger, "state": run.state,
                     "waiting_reason": run.waiting_reason, "created_at": run.created_at,
                     "waiting_for_scenario": waiting_for, "batch_id": run.batch_id,
-                    "revision": run.scenario.revision, "objects": objects(&run.id)?
+                    "revision": run.scenario.revision, "objects": objects(&run.id)?,
+                    "not_executed": run.deferred_items
                 }))
             }
             None => None,
@@ -1013,7 +1014,7 @@ pub extern "C" fn qadren_scenario_run_state(
                 "id": run.id, "trigger": run.trigger, "state": run.state,
                 "error": run.error, "batch_id": run.batch_id,
                 "created_at": run.created_at, "finished_at": run.finished_at,
-                "objects": objects(&run.id)?
+                "objects": objects(&run.id)?, "not_executed": run.deferred_items
             })),
             None => None,
         };
@@ -2242,6 +2243,59 @@ mod tests {
         .unwrap();
         unsafe { qadren_registry_free_string(selected_pointer) };
         assert_eq!(selected["data"], true);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn scenario_run_state_reports_deferred_plan_items_through_ffi() {
+        let file = std::env::temp_dir().join(format!(
+            "qadren-run-state-ffi-{}-{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut registry = Registry::open(&file).unwrap();
+        let left = registry.add("local_filesystem", "Left").unwrap();
+        let right = registry.add("local_filesystem", "Right").unwrap();
+        let scenario_id = registry
+            .create_scenario(
+                "Documents",
+                &left,
+                "/left",
+                &right,
+                "/right",
+                "left_to_right",
+            )
+            .unwrap();
+        let reference = ScenarioReference {
+            scenario_id: scenario_id.clone(),
+            revision: 1,
+        };
+        let batch = registry.begin_scenario_create_batch(&reference).unwrap();
+        let run = registry
+            .begin_manual_run(&reference, "plan", &batch, 42)
+            .unwrap();
+
+        let database = CString::new(file.to_str().unwrap()).unwrap();
+        let scenario = CString::new(scenario_id).unwrap();
+        let active_pointer = qadren_scenario_run_state(database.as_ptr(), scenario.as_ptr());
+        let active: Value =
+            serde_json::from_str(unsafe { CStr::from_ptr(active_pointer) }.to_str().unwrap())
+                .unwrap();
+        unsafe { qadren_registry_free_string(active_pointer) };
+        assert_eq!(active["data"]["active"]["not_executed"], 42);
+
+        registry
+            .finish_scenario_run(&run, "completed", None)
+            .unwrap();
+        let last_pointer = qadren_scenario_run_state(database.as_ptr(), scenario.as_ptr());
+        let last: Value =
+            serde_json::from_str(unsafe { CStr::from_ptr(last_pointer) }.to_str().unwrap())
+                .unwrap();
+        unsafe { qadren_registry_free_string(last_pointer) };
+        assert_eq!(last["data"]["last"]["not_executed"], 42);
         std::fs::remove_file(file).unwrap();
     }
 

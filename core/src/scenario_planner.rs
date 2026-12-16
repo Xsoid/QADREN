@@ -27,9 +27,15 @@ pub const SELECTION_NAME_VARIANT_REASON: &str =
 /// Conservative comparison key: NFC form and lowercase. A false match only
 /// makes a path non-executable; it never authorizes an effect.
 pub fn name_key(path: &str) -> String {
+    canonical_name(path).to_lowercase()
+}
+
+/// Canonical Unicode form without case folding. An adapter-specific planner
+/// policy can use this to distinguish an NFC/NFD alias from a case collision.
+pub fn canonical_name(path: &str) -> String {
     ComposingNormalizerBorrowed::new_nfc()
         .normalize(path)
-        .to_lowercase()
+        .into_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,12 +127,10 @@ fn matches_confirmed(observed: &ObservedFile, confirmed: &ConfirmedFileVersion) 
         {
             true
         }
-        _ => {
-            crate::local_fs::same_object_revision(
-                observed.object_revision.as_deref(),
-                confirmed.object_revision.as_deref(),
-            )
-        }
+        _ => crate::local_fs::same_object_revision(
+            observed.object_revision.as_deref(),
+            confirmed.object_revision.as_deref(),
+        ),
     }
 }
 

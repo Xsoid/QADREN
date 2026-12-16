@@ -453,7 +453,19 @@ struct ScenarioRunResult: Equatable {
 
     static func evaluate(_ snapshot: ScenarioWidgetSnapshot) -> ScenarioRunResult? {
         guard snapshot.run?.active == nil, snapshot.planCheck == nil, let last = snapshot.run?.last else { return nil }
+        let deferred = max(0, last.not_executed ?? 0)
         guard let files = snapshot.files else {
+            if deferred > 0 {
+                let deferredText = "Не выполнено: \(deferred.formatted())"
+                if last.state == "failed" {
+                    let reason = last.error.map(QADRENUserMessage.text(for:)) ?? "Запуск завершился с ошибкой."
+                    return ScenarioRunResult(
+                        files: nil, short: deferredText,
+                        note: reason + "\n" + deferredText, noteTone: .failed
+                    )
+                }
+                return ScenarioRunResult(files: nil, short: deferredText, note: deferredText, noteTone: .paused)
+            }
             guard last.state == "completed" else { return ScenarioRunResult(files: nil, short: nil, note: nil, noteTone: nil) }
             if !snapshot.subsystems.isEmpty {
                 let results = last.objects ?? []
@@ -470,16 +482,21 @@ struct ScenarioRunResult: Equatable {
             let text = "Изменений не было."
             return ScenarioRunResult(files: nil, short: text, note: text, noteTone: nil)
         }
+        let notExecuted = files.remaining + deferred
         let parts = [
             (files.created, "новых"), (files.updated, "заменено"), (files.deleted, "удалено"), (files.errors, "ошибок"),
+            (notExecuted, "не выполнено"),
         ].filter { $0.0 > 0 }.map { "\($0.1) \($0.0.formatted())" }
         let short = parts.isEmpty ? "Изменений не было." : parts.joined(separator: " · ").capitalizedFirst
         if files.errors > 0 {
             let reason = files.topFailure.map(QADRENUserMessage.text(for:)) ?? "Следующий запуск повторит эти файлы."
-            return ScenarioRunResult(files: files, short: short, note: reason, noteTone: .failed)
+            let note = notExecuted > 0
+                ? reason + "\nНе выполнено: \(notExecuted.formatted())"
+                : reason
+            return ScenarioRunResult(files: files, short: short, note: note, noteTone: .failed)
         }
-        if files.remaining > 0 {
-            return ScenarioRunResult(files: files, short: short, note: "Не выполнено: \(files.remaining.formatted())", noteTone: .paused)
+        if notExecuted > 0 {
+            return ScenarioRunResult(files: files, short: short, note: "Не выполнено: \(notExecuted.formatted())", noteTone: .paused)
         }
         return ScenarioRunResult(files: files, short: short, note: nil, noteTone: nil)
     }

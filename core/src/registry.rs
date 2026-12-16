@@ -4072,6 +4072,28 @@ impl Registry {
         Ok((direction, scope))
     }
 
+    /// True only when the exact revision reads from Yandex Disk and writes to
+    /// an SMB share. macOS smbfs accepts canonically equivalent NFC and NFD
+    /// names for one object, so the streaming planner can join that one safe
+    /// alias case without weakening its general collision guard.
+    pub fn scenario_uses_yandex_to_smb_aliases(
+        &self,
+        reference: &ScenarioReference,
+    ) -> Result<bool> {
+        let stored = self
+            .get_scenario_revision(&reference.scenario_id, reference.revision)?
+            .ok_or(RegistryError::NotFound)?;
+        let (source_id, destination_id) = match stored.direction.as_str() {
+            "left_to_right" => (&stored.left_connection_id, &stored.right_connection_id),
+            "right_to_left" => (&stored.right_connection_id, &stored.left_connection_id),
+            _ => return Ok(false),
+        };
+        let source = self.get(source_id)?.ok_or(RegistryError::NotFound)?;
+        let destination = self.get(destination_id)?.ok_or(RegistryError::NotFound)?;
+        Ok(source.adapter == crate::storage_access::YANDEX_DISK
+            && destination.adapter == crate::storage_access::SMB_SHARE)
+    }
+
     /// Add or reopen one metadata-only conflict task. This has no adapter or
     /// JobStore effect and therefore cannot stop the main transfer flow.
     pub fn queue_conflict_task(
@@ -5614,6 +5636,91 @@ mod tests {
     }
 
     #[test]
+    fn source_wins_confirmation_follows_only_an_unchanged_destination_and_selection() {
+        let db = Registry::in_memory().unwrap();
+        let left = db.add("local_filesystem", "Left").unwrap();
+        let right = db.add("local_filesystem", "Right").unwrap();
+        let other = db.add("local_filesystem", "Other").unwrap();
+        let scope = ScenarioScope {
+            selected_paths: vec!["Documents".into()],
+            deletion_mode: DeletionMode::Paranoid,
+            excluded_paths: Vec::new(),
+        };
+        let id = db
+            .create_scenario_with_scope(
+                "Documents",
+                &left,
+                "/source",
+                &right,
+                "/archive",
+                "left_to_right",
+                &scope,
+            )
+            .unwrap();
+
+        assert!(!db.scenario_source_wins_confirmed(&id, 1).unwrap());
+        db.confirm_scenario_source_wins(&id, 1).unwrap();
+        assert!(db.scenario_source_wins_confirmed(&id, 1).unwrap());
+
+        // A different name and source root do not change what the rule can
+        // replace or delete in the destination.
+        db.update_scenario_with_scope(
+            &id,
+            ScenarioUpdate {
+                name: "Renamed",
+                left_connection_id: &left,
+                left_root: "/new-source",
+                right_connection_id: &right,
+                right_root: "/archive",
+                direction: "left_to_right",
+            },
+            &scope,
+        )
+        .unwrap();
+        assert!(db.scenario_source_wins_confirmed(&id, 2).unwrap());
+
+        db.update_scenario_with_scope(
+            &id,
+            ScenarioUpdate {
+                name: "Renamed",
+                left_connection_id: &left,
+                left_root: "/new-source",
+                right_connection_id: &other,
+                right_root: "/archive",
+                direction: "left_to_right",
+            },
+            &scope,
+        )
+        .unwrap();
+        assert!(!db.scenario_source_wins_confirmed(&id, 3).unwrap());
+        db.confirm_scenario_source_wins(&id, 3).unwrap();
+
+        let changed_scope = ScenarioScope {
+            selected_paths: vec!["Documents".into(), "Photos".into()],
+            ..scope
+        };
+        db.update_scenario_with_scope(
+            &id,
+            ScenarioUpdate {
+                name: "Renamed",
+                left_connection_id: &left,
+                left_root: "/new-source",
+                right_connection_id: &other,
+                right_root: "/archive",
+                direction: "left_to_right",
+            },
+            &changed_scope,
+        )
+        .unwrap();
+        assert!(!db.scenario_source_wins_confirmed(&id, 4).unwrap());
+
+        assert!(matches!(
+            db.confirm_scenario_source_wins(&id, 99),
+            Err(RegistryError::NotFound)
+        ));
+    }
+
+    #[test]
     fn unsafe_selection_is_refused_without_a_new_scenario() {
         let db = Registry::in_memory().unwrap();
         let left = db.add("local_filesystem", "Left").unwrap();
@@ -5771,7 +5878,10 @@ mod tests {
         let through = DateTime::parse_from_rfc3339("2026-10-20T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        assert_eq!(db.stage_due_schedule_occurrences(after, through).unwrap(), 1);
+        assert_eq!(
+            db.stage_due_schedule_occurrences(after, through).unwrap(),
+            1
+        );
         assert_eq!(db.pending_schedule_job_outbox().unwrap().len(), 1);
 
         db.remove_scenario_schedule(&scenario, &schedule).unwrap();
@@ -6551,6 +6661,7 @@ mod tests {
                  ALTER TABLE scenario_schedules DROP COLUMN days_mask;
                  ALTER TABLE scenario_schedules DROP COLUMN interval_hours;
                  ALTER TABLE scenario_schedules DROP COLUMN anchor_utc;
+                 ALTER TABLE scenario_schedules DROP COLUMN removed;
                  ALTER TABLE scenario_runs DROP COLUMN write_lock;
                  ALTER TABLE scenario_runs DROP COLUMN waiting_for_scenario_id;
                  DROP TABLE ispmanager_settings;
@@ -6900,6 +7011,7 @@ mod tests {
                  DROP TRIGGER batch_counts_delete;
                  DROP TRIGGER batch_counts_update;
                  DROP TABLE scenario_create_batch_counts;
+                 ALTER TABLE scenario_schedules DROP COLUMN removed;
                  PRAGMA user_version = 35;",
             )
             .unwrap();

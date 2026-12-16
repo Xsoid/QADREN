@@ -104,6 +104,11 @@ create_scenario() {
   choose_folder 0 "$left"
   choose_folder 1 "$right"
   ax press Настройки AXButton "Создать сценарий" 0
+  if [[ "$mode" != "two_way" ]]; then
+    ax wait Настройки AXButton "Подтвердить и сохранить" 5
+    ax press Настройки AXButton "Подтвердить и сохранить"
+  fi
+  ax gone Настройки AXTextField "Название сценария" 10
   ax wait Настройки AXStaticText "$name"
 }
 open_plan() {
@@ -793,6 +798,9 @@ ax wait Настройки AXCheckBox "Выбрать other" 10
 ax press Настройки AXCheckBox "Выбрать other"
 choose_folder 1 "$BDST"
 ax press Настройки AXButton "Создать сценарий" 0
+ax wait Настройки AXButton "Подтвердить и сохранить" 5
+ax press Настройки AXButton "Подтвердить и сохранить"
+ax gone Настройки AXTextField "Название сценария" 10
 ax wait Настройки AXStaticText "E2E browser"
 B_ID="$(registry_sql "select id from scenarios where name='E2E browser'")"
 B_SELECTED="$(registry_sql "select relative_path from scenario_revision_selection where scenario_id='$B_ID' order by relative_path" | tr '\n' '|')"

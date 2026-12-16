@@ -324,6 +324,8 @@ struct ScenarioRunState: Decodable, Equatable {
         var revision: UInt64? = nil
         /// Finished objects of a Backup/export run so far.
         var objects: [ObjectResult]? = nil
+        /// Plan items that this run could not execute safely.
+        var not_executed: Int? = nil
     }
     /// The result of one database, Cron, DNS zone, or mail domain of a run.
     struct ObjectResult: Decodable, Equatable {
@@ -346,6 +348,8 @@ struct ScenarioRunState: Decodable, Equatable {
         let created_at: Int64
         let finished_at: Int64?
         var objects: [ObjectResult]? = nil
+        /// Plan items that this run could not execute safely.
+        var not_executed: Int? = nil
     }
     struct SkippedSlot: Decodable, Equatable {
         let schedule_id: String

@@ -16,7 +16,8 @@ use crate::model::{
 };
 use crate::registry::Registry;
 use crate::scenario_planner::{
-    name_key, plan_mirror_path, plan_path, ObservedFile, PathObservation, PlanAction, SideChange,
+    canonical_name, name_key, plan_mirror_path, plan_path, ObservedFile, PathObservation,
+    PlanAction, SideChange,
 };
 use crate::snapshot::{SnapshotError, SnapshotStore};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -364,6 +365,111 @@ struct GroupPath {
     confirmed: Option<FileSyncState>,
 }
 
+/// Join one Yandex source name and one SMB destination name when they differ
+/// only by canonical Unicode normalization. Keep case variants, special
+/// entries, and groups with more than one object blocked as collisions.
+fn merge_yandex_smb_alias(
+    group: BTreeMap<String, GroupPath>,
+    direction: SyncDirection,
+) -> BTreeMap<String, GroupPath> {
+    if group.len() != 2 {
+        return group;
+    }
+    let entries = group.iter().collect::<Vec<_>>();
+    let (first_path, first) = entries[0];
+    let (second_path, second) = entries[1];
+    if first_path == second_path || canonical_name(first_path) != canonical_name(second_path) {
+        return group;
+    }
+    if [first, second].into_iter().any(|entry| {
+        entry.left.as_ref().is_some_and(|(_, special)| *special)
+            || entry.right.as_ref().is_some_and(|(_, special)| *special)
+    }) {
+        return group;
+    }
+
+    let source_is_left = match direction {
+        SyncDirection::LeftToRight => true,
+        SyncDirection::RightToLeft => false,
+        SyncDirection::Bidirectional => return group,
+    };
+    let source_observed = |entry: &GroupPath| {
+        if source_is_left {
+            entry.left.is_some()
+        } else {
+            entry.right.is_some()
+        }
+    };
+    let destination_observed = |entry: &GroupPath| {
+        if source_is_left {
+            entry.right.is_some()
+        } else {
+            entry.left.is_some()
+        }
+    };
+    let confirmed_source = |entry: &GroupPath| {
+        entry.confirmed.as_ref().is_some_and(|state| {
+            if source_is_left {
+                state.left.is_some()
+            } else {
+                state.right.is_some()
+            }
+        })
+    };
+
+    let observed_sources = [first, second]
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, entry)| source_observed(entry).then_some(index))
+        .collect::<Vec<_>>();
+    let source_index = match observed_sources.as_slice() {
+        [index] => *index,
+        [] => {
+            let baseline_sources = [first, second]
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, entry)| confirmed_source(entry).then_some(index))
+                .collect::<Vec<_>>();
+            match baseline_sources.as_slice() {
+                [index] => *index,
+                _ => return group,
+            }
+        }
+        _ => return group,
+    };
+    let destination_index = 1 - source_index;
+    let source_entry = entries[source_index].1;
+    let destination_entry = entries[destination_index].1;
+    if destination_observed(source_entry)
+        || source_observed(destination_entry)
+        || !destination_observed(destination_entry)
+        || [first, second]
+            .into_iter()
+            .filter(|entry| entry.confirmed.is_some())
+            .count()
+            > 1
+    {
+        return group;
+    }
+
+    let mut owned = group.into_iter().collect::<Vec<_>>();
+    let (source_path, mut source_entry) = owned.remove(source_index);
+    let (_, mut destination_entry) = owned.remove(0);
+    if source_is_left {
+        source_entry.right = destination_entry.right.take();
+    } else {
+        source_entry.left = destination_entry.left.take();
+    }
+    source_entry.confirmed = source_entry
+        .confirmed
+        .or(destination_entry.confirmed.take())
+        .map(|mut state| {
+            state.relative_path = source_path.clone();
+            state
+        });
+    BTreeMap::from([(source_path, source_entry)])
+}
+
 /// Build a waiting plan: copy the baselines, stream the sorted merge, decide
 /// each name-key group, and store the rows. One transaction; a crash leaves
 /// the plan `building` and the Worker builds it again from the start.
@@ -388,6 +494,9 @@ pub fn build_plan(store_path: &std::path::Path, registry: &Registry, id: &str) -
         )?;
     let (direction, scope) = registry
         .scenario_plan_inputs(&reference)
+        .map_err(|_| SnapshotError::Blocked("scenario_unavailable".into()))?;
+    let merge_canonical_aliases = registry
+        .scenario_uses_yandex_to_smb_aliases(&reference)
         .map_err(|_| SnapshotError::Blocked("scenario_unavailable".into()))?;
     let scope = ScenarioScope {
         selected_paths: ScenarioScope::normalized_selection(&scope.selected_paths)
@@ -463,13 +572,16 @@ pub fn build_plan(store_path: &std::path::Path, registry: &Registry, id: &str) -
         let mut flush = |group: &mut BTreeMap<String, GroupPath>, seq: &mut i64| -> Result<()> {
             // In a mirror, a destination object outside the scope stays in
             // the group: it is a deletion, and it counts for a collision.
-            let in_scope: Vec<_> = std::mem::take(group)
+            let mut in_scope: BTreeMap<_, _> = std::mem::take(group)
                 .into_iter()
                 .filter(|(path, entry)| {
                     scope.classify(path, name_key) != ScopeMatch::Outside
                         || (mirror && entry.right.is_some())
                 })
                 .collect();
+            if merge_canonical_aliases {
+                in_scope = merge_yandex_smb_alias(in_scope, direction);
+            }
             let collides = in_scope.len() > 1;
             for (path, entry) in in_scope {
                 let skipped = entry.left.as_ref().is_some_and(|(_, special)| *special)
@@ -830,4 +942,175 @@ pub fn plan_creates_page(
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::Registry;
+    use crate::scenario_planner::name_key;
+    use crate::snapshot::SnapshotStore;
+
+    fn temporary_root(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "qadren-plan-store-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        root
+    }
+
+    fn complete_snapshot(
+        db: &Connection,
+        id: &str,
+        connection: &str,
+        kind: &str,
+        path: &str,
+        md5: &str,
+    ) {
+        db.execute(
+            "INSERT INTO snapshots(
+                id,fingerprint,connection_id,kind,root,selection,state,files,
+                started_at,finished_at,exclusions
+             ) VALUES(?1,?1,?2,?3,'root','[]','complete',1,1,1,'[]')",
+            params![id, connection, kind],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO snapshot_files(
+                snapshot_id,relative_path,name_key,size,revision,md5,special
+             ) VALUES(?1,?2,?3,4,?4,?4,0)",
+            params![id, path, name_key(path), md5],
+        )
+        .unwrap();
+    }
+
+    fn observed(path: &str) -> (ObservedFile, bool) {
+        (
+            ObservedFile {
+                relative_path: path.into(),
+                object_revision: None,
+                size: 1,
+                checksum_md5: None,
+            },
+            false,
+        )
+    }
+
+    #[test]
+    fn yandex_smb_alias_policy_keeps_ambiguous_names_blocked() {
+        let case_variants = BTreeMap::from([
+            (
+                "Report.txt".into(),
+                GroupPath {
+                    left: Some(observed("Report.txt")),
+                    ..Default::default()
+                },
+            ),
+            (
+                "report.txt".into(),
+                GroupPath {
+                    right: Some(observed("report.txt")),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        assert_eq!(
+            merge_yandex_smb_alias(case_variants, SyncDirection::LeftToRight).len(),
+            2,
+            "case variants can be distinct provider objects"
+        );
+
+        let multiple_objects = BTreeMap::from([
+            (
+                "cafe\u{301}.txt".into(),
+                GroupPath {
+                    left: Some(observed("cafe\u{301}.txt")),
+                    ..Default::default()
+                },
+            ),
+            (
+                "caf\u{e9}.txt".into(),
+                GroupPath {
+                    right: Some(observed("caf\u{e9}.txt")),
+                    ..Default::default()
+                },
+            ),
+            (
+                "CAFÉ.txt".into(),
+                GroupPath {
+                    left: Some(observed("CAFÉ.txt")),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        assert_eq!(
+            merge_yandex_smb_alias(multiple_objects, SyncDirection::LeftToRight).len(),
+            3,
+            "more than one provider object stays a collision"
+        );
+    }
+
+    #[test]
+    fn yandex_to_smb_canonical_unicode_alias_is_one_update() {
+        let root = temporary_root("canonical-alias");
+        let registry_path = root.join("connections.sqlite3");
+        let snapshot_path = root.join("snapshots.sqlite3");
+        let registry = Registry::open(&registry_path).unwrap();
+        let yandex = registry.add("yandex_disk", "Source").unwrap();
+        let smb = registry.add("smb_share", "Destination").unwrap();
+        let scenario = registry
+            .create_scenario(
+                "Backup",
+                &yandex,
+                "disk:/source",
+                &smb,
+                "/destination",
+                "left_to_right",
+            )
+            .unwrap();
+        let reference = ScenarioReference {
+            scenario_id: scenario,
+            revision: 1,
+        };
+        let source_path = "cafe\u{301}.txt";
+        let destination_path = "caf\u{e9}.txt";
+        let store = SnapshotStore::open(&snapshot_path).unwrap();
+        complete_snapshot(
+            store.connection(),
+            "left",
+            &yandex,
+            "yandex_disk",
+            source_path,
+            "11111111111111111111111111111111",
+        );
+        complete_snapshot(
+            store.connection(),
+            "right",
+            &smb,
+            "local",
+            destination_path,
+            "22222222222222222222222222222222",
+        );
+        let plan = request_plan(store.connection(), &reference, "left", "right").unwrap();
+        drop(store);
+
+        let info = build_plan(&snapshot_path, &registry, &plan).unwrap();
+        assert_eq!(info.state, "complete");
+        let store = SnapshotStore::open_for_reading(&snapshot_path).unwrap();
+        let rows = plan_page(store.connection(), &plan, None, None, 0, 10).unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "one provider object must produce one plan row"
+        );
+        assert_eq!(rows[0]["relative_path"], source_path);
+        assert_eq!(rows[0]["action"]["kind"], "update");
+        assert_eq!(rows[0]["action"]["from_left"], true);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

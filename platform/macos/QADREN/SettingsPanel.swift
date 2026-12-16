@@ -391,7 +391,7 @@ struct SettingsPanelView: View {
     private func saveScenario(
         _ name: String, _ leftID: String, _ leftRoot: String,
         _ rightID: String, _ rightRoot: String, _ direction: String,
-        _ scope: ScenarioScopeDraft
+        _ scope: ScenarioScopeDraft, _ confirmSourceWins: Bool
     ) -> String? {
         do {
             let localID: String?
@@ -403,6 +403,7 @@ struct SettingsPanelView: View {
             }
             let resolvedLeftID = leftID == "local-computer" ? localID! : leftID
             let resolvedRightID = rightID == "local-computer" ? localID! : rightID
+            let previousIDs = Set(scenarios.entries.map(\.id))
             let result: String?
             if let editedScenario {
                 result = scenarios.update(
@@ -420,6 +421,25 @@ struct SettingsPanelView: View {
             }
             if result == nil {
                 connections.refresh()
+                let saved = if let editedScenario {
+                    scenarios.entries.first { $0.id == editedScenario.id }
+                } else {
+                    scenarios.entries.first { !previousIDs.contains($0.id) }
+                }
+                guard let saved else {
+                    return "Сценарий сохранён, но QADREN не смог прочитать его новую ревизию. Откройте сценарий снова."
+                }
+                if confirmSourceWins {
+                    do {
+                        _ = try StorageRegistryBridge.scenarioSourceWins(scenario: saved, confirm: true)
+                    } catch {
+                        // The configuration is already saved. Continue editing
+                        // that Scenario instead of creating a duplicate.
+                        self.editedScenario = saved
+                        return "Сценарий сохранён, но подтверждение правила не записано: "
+                            + error.localizedDescription
+                    }
+                }
                 editedScenario = nil
                 isEditingScenario = false
             }
@@ -3287,6 +3307,27 @@ enum ScheduleWording {
     }
 }
 
+/// Whether saving this draft must ask for the one-time rule that the source
+/// wins. Core carries the rule only while direction, destination, and
+/// selection stay the same (D-025 section 4).
+enum ScenarioSourceWinsConfirmation {
+    static func required(
+        existing: ScenarioEntry?, confirmed: Bool,
+        leftID: String, leftRoot: String, rightID: String, rightRoot: String,
+        direction: String, selectedPaths: Set<String>
+    ) -> Bool {
+        guard direction != "bidirectional" else { return false }
+        guard let existing, confirmed else { return true }
+        guard existing.direction == direction else { return true }
+        let oldDestination = existing.direction == "right_to_left"
+            ? (existing.left_connection_id, existing.left_root)
+            : (existing.right_connection_id, existing.right_root)
+        let newDestination = direction == "right_to_left"
+            ? (leftID, leftRoot) : (rightID, rightRoot)
+        return oldDestination != newDestination || Set(existing.selected_paths) != selectedPaths
+    }
+}
+
 private struct ScenarioEditorView: View {
     let connections: [StorageEntry]
     /// ISPmanager connections offered as a source. Picking one opens the
@@ -3294,7 +3335,9 @@ private struct ScenarioEditorView: View {
     var backupSources: [StorageEntry] = []
     var chooseBackupSource: (String) -> Void = { _ in }
     let scenario: ScenarioEntry?
-    let saveScenario: (String, String, String, String, String, String, ScenarioScopeDraft) -> String?
+    let saveScenario: (
+        String, String, String, String, String, String, ScenarioScopeDraft, Bool
+    ) -> String?
     let removeScenario: (String) -> String?
     let cancel: () -> Void
     @State private var confirmRemoval = false
@@ -3307,6 +3350,7 @@ private struct ScenarioEditorView: View {
     @State private var direction = "left_to_right"
     @State private var scope = ScenarioScopeDraft()
     @State private var confirmSimpleDeletions = false
+    @State private var confirmSourceWins = false
     @State private var error: String?
     /// Scenarios whose roots overlap these roots (D-025 section 11).
     @State private var overlaps: [String] = []
@@ -3334,7 +3378,7 @@ private struct ScenarioEditorView: View {
                         ChoiceCards(
                             options: [
                                 .init(value: "left_to_right", title: "В одну сторону",
-                                      detail: "Из источника в назначение.", symbol: "arrow.right"),
+                                      detail: "Источник главный: изменения в назначении заменяются.", symbol: "arrow.right"),
                             ] + (sourceIsYandex ? [] : [
                                 .init(value: "bidirectional", title: "В обе стороны",
                                       detail: "Конфликты — только с вашим решением.", symbol: "arrow.left.arrow.right"),
@@ -3393,7 +3437,7 @@ private struct ScenarioEditorView: View {
                     }
                 )
                 ScenarioRetryBox(retryUntilSuccess: $scope.retryUntilSuccess)
-                Text("Создание сохраняет только конфигурацию. Передача файлов начинается позднее, только из проверенного плана и после отдельного подтверждения.")
+                Text("Создание сохраняет только конфигурацию. Передача файлов начинается позднее, только из проверенного плана.")
                     .font(.caption).foregroundStyle(.secondary)
                 if let error {
                     SettingsNotice(text: error, symbol: "exclamationmark.triangle")
@@ -3448,7 +3492,15 @@ private struct ScenarioEditorView: View {
             Button("Отмена", role: .cancel) {}
             Button("Включить", role: .destructive) { scope.deletionMode = .simple }
         } message: {
-            Text("Файлы, удалённые в источнике, будут удаляться и в назначении без вопроса — если они уже синхронизированы и не менялись. Удаление идёт в Корзину, без Корзины — навсегда. Больше 20 удалений — только с подтверждением.")
+            Text("Файлы, удалённые в источнике, будут удаляться и в назначении без вопроса — если они уже синхронизированы и не менялись. Удаление идёт в Корзину, без Корзины — навсегда.")
+        }
+        .confirmationDialog("Источник всегда прав", isPresented: $confirmSourceWins) {
+            Button("Отмена", role: .cancel) {}
+            Button("Подтвердить и сохранить", role: .destructive) {
+                commit(confirmSourceWins: true)
+            }
+        } message: {
+            Text(sourceWinsRuleText)
         }
     }
 
@@ -3462,8 +3514,43 @@ private struct ScenarioEditorView: View {
             && !leftRoot.isEmpty && !rightRoot.isEmpty
             && (leftID != rightID || leftRoot != rightRoot)
     }
+
+    private var destinationIsNetworkDrive: Bool {
+        let destinationID = direction == "right_to_left" ? leftID : rightID
+        return connections.first { $0.id == destinationID }?.adapter == "smb_share"
+    }
+
+    private var sourceWinsRuleText: String {
+        let deletions = scope.deletionMode == .simple
+            ? "Файлы, удалённые в источнике, удаляются и в назначении без отдельного вопроса."
+            : "Каждое удаление в назначении будет ждать отдельного решения."
+        let trash = destinationIsNetworkDrive
+            ? "На сетевом диске Корзины обычно нет: заменённая или удалённая версия пропадает навсегда."
+            : "Заменённая или удалённая версия уходит в Корзину, если она доступна."
+        return "Источник всегда главный. QADREN заменяет изменённые файлы в назначении версиями из источника. "
+            + deletions + " " + trash
+            + " Если источник недоступен или его снимок неполный, QADREN ничего не заменяет и не удаляет."
+    }
+
     private func save() {
-        error = saveScenario(name, leftID, leftRoot, rightID, rightRoot, direction, scope)
+        let confirmed = scenario.flatMap {
+            try? StorageRegistryBridge.scenarioSourceWins(scenario: $0, confirm: false)
+        } ?? false
+        if ScenarioSourceWinsConfirmation.required(
+            existing: scenario, confirmed: confirmed,
+            leftID: leftID, leftRoot: leftRoot, rightID: rightID, rightRoot: rightRoot,
+            direction: direction, selectedPaths: scope.selectedPaths
+        ) {
+            confirmSourceWins = true
+        } else {
+            commit(confirmSourceWins: false)
+        }
+    }
+
+    private func commit(confirmSourceWins: Bool) {
+        error = saveScenario(
+            name, leftID, leftRoot, rightID, rightRoot, direction, scope, confirmSourceWins
+        )
     }
 }
 
@@ -4693,7 +4780,7 @@ private struct ScenarioDeletionModeBox: View {
                     choose: choose
                 )
                 if mode == .simple {
-                    Label("В Корзину; без Корзины — навсегда. Больше 20 удалений — только с подтверждением.", systemImage: "info.circle")
+                    Label("Все удаления выполняются по правилу сценария. В Корзину; без Корзины — навсегда.", systemImage: "info.circle")
                         .font(.caption).foregroundStyle(.secondary)
                     if networkDrive {
                         Label("На сетевом диске Корзины обычно нет: удалённые там файлы не восстановить из Корзины.", systemImage: "exclamationmark.triangle")
