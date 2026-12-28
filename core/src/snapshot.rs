@@ -19,7 +19,9 @@ use crate::local_fs::{LocalError, LocalFilesystem};
 use crate::scenario_planner::name_key;
 use crate::yandex::{YandexError, YandexMetadataClient};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Condvar, Mutex};
 
 /// Entries in one Yandex Disk folder page.
 const YANDEX_PAGE: u32 = 1_000;
@@ -44,6 +46,64 @@ impl From<rusqlite::Error> for SnapshotError {
 }
 
 pub type Result<T> = std::result::Result<T, SnapshotError>;
+
+/// A process-local request limit shared by every metadata walk of one
+/// connection. The Worker owns one instance for all active Scenario runs.
+pub struct MetadataRequestLimiter {
+    limit: usize,
+    in_flight: Mutex<HashMap<String, usize>>,
+    wake: Condvar,
+}
+
+impl MetadataRequestLimiter {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            in_flight: Mutex::new(HashMap::new()),
+            wake: Condvar::new(),
+        }
+    }
+
+    pub fn acquire<'a>(&'a self, connection_id: &str) -> MetadataRequestPermit<'a> {
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while in_flight.get(connection_id).copied().unwrap_or(0) >= self.limit {
+            in_flight = self
+                .wake
+                .wait(in_flight)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *in_flight.entry(connection_id.to_owned()).or_default() += 1;
+        MetadataRequestPermit {
+            limiter: self,
+            connection_id: connection_id.to_owned(),
+        }
+    }
+}
+
+pub struct MetadataRequestPermit<'a> {
+    limiter: &'a MetadataRequestLimiter,
+    connection_id: String,
+}
+
+impl Drop for MetadataRequestPermit<'_> {
+    fn drop(&mut self) {
+        let mut in_flight = self
+            .limiter
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = in_flight.get_mut(&self.connection_id) {
+            *count -= 1;
+            if *count == 0 {
+                in_flight.remove(&self.connection_id);
+            }
+        }
+        self.limiter.wake.notify_all();
+    }
+}
 
 /// What a snapshot walks: one Scenario side with its selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -255,6 +315,16 @@ impl SnapshotStore {
     pub fn open_for_reading(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(2))?;
+        Ok(Self { db })
+    }
+
+    /// Open an initialized store for one parallel walk step. Schema and WAL
+    /// setup belong to `open`; repeating them in every walk thread can take a
+    /// database lock before the actual bounded write transaction starts.
+    pub fn open_for_walking(path: &Path) -> Result<Self> {
+        let db = Connection::open(path)?;
+        db.busy_timeout(std::time::Duration::from_secs(30))?;
+        db.pragma_update(None, "foreign_keys", "ON")?;
         Ok(Self { db })
     }
 
@@ -693,16 +763,17 @@ fn skipped(relative_path: String) -> SnapshotFile {
 /// Folders that one Yandex step takes from the queue.
 const YANDEX_FOLDERS_PER_STEP: usize = 64;
 
-/// Read up to 64 pending folder pages with `parallel` requests in flight at
-/// all times, and write each page as soon as it arrives. A page error stops
-/// the step; pages already written stay.
+/// Read up to 64 pending folder pages within the shared connection request
+/// limit, and write each page as soon as it arrives. A page error stops the
+/// step; pages already written stay.
 pub fn walk_yandex_step(
     store: &SnapshotStore,
     client: &YandexMetadataClient,
     token: &str,
     id: &str,
     root: &str,
-    parallel: usize,
+    connection_id: &str,
+    limiter: &MetadataRequestLimiter,
 ) -> Result<StepOutcome> {
     let folders = store.pending_folders(id, YANDEX_FOLDERS_PER_STEP)?;
     if folders.is_empty() {
@@ -726,7 +797,7 @@ pub fn walk_yandex_step(
     let mut failure = None;
     std::thread::scope(|scope| -> Result<()> {
         let (sender, receiver) = std::sync::mpsc::channel();
-        for _ in 0..parallel.max(1) {
+        for _ in 0..limiter.limit {
             let sender = sender.clone();
             let (queue, stop, remote) = (&queue, &stop, &remote);
             scope.spawn(move || loop {
@@ -736,6 +807,7 @@ pub fn walk_yandex_step(
                 let Some(folder) = queue.lock().ok().and_then(|mut queue| queue.pop_front()) else {
                     break;
                 };
+                let _permit = limiter.acquire(connection_id);
                 let result = client.list_folder_page(
                     token,
                     &remote(&folder.path),
@@ -1053,6 +1125,154 @@ pub fn walk_sftp_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_yandex_walks_share_the_connection_limit() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Barrier::new(5));
+        let release = Arc::new(Barrier::new(5));
+        let server_active = Arc::clone(&active);
+        let server_peak = Arc::clone(&peak);
+        let server_admitted = Arc::clone(&admitted);
+        let server_started = Arc::clone(&started);
+        let server_release = Arc::clone(&release);
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for stream in listener.incoming().take(8) {
+                let mut stream = stream.unwrap();
+                let active = Arc::clone(&server_active);
+                let peak = Arc::clone(&server_peak);
+                let admitted = Arc::clone(&server_admitted);
+                let started = Arc::clone(&server_started);
+                let release = Arc::clone(&server_release);
+                requests.push(std::thread::spawn(move || {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    if admitted.fetch_add(1, Ordering::SeqCst) < 4 {
+                        started.wait();
+                        release.wait();
+                    }
+                    let mut request = [0_u8; 8192];
+                    let size = stream.read(&mut request).unwrap();
+                    assert!(String::from_utf8_lossy(&request[..size])
+                        .starts_with("GET /v1/disk/resources?"));
+                    let body = r#"{"name":"file.txt","path":"disk:/file.txt","type":"file","size":1,"md5":"abcdef0123456789abcdef0123456789"}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(), body
+                    );
+                    stream.write_all(response.as_bytes()).unwrap();
+                    active.fetch_sub(1, Ordering::SeqCst);
+                }));
+            }
+            for request in requests {
+                request.join().unwrap();
+            }
+        });
+
+        let base = std::env::temp_dir().join(format!(
+            "qadren-yandex-parallel-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("snapshots.sqlite3");
+        let owner = SnapshotStore::open(&path).unwrap();
+        let key = |root: &str| SnapshotKey {
+            connection_id: "shared-yandex".into(),
+            kind: "yandex_disk".into(),
+            root: root.into(),
+            selection: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+            exclusions: vec![],
+        };
+        let first = owner.start(&key("disk:/first")).unwrap();
+        let second = owner.start(&key("disk:/second")).unwrap();
+        let first_store = SnapshotStore::open_for_walking(&path).unwrap();
+        let second_store = SnapshotStore::open_for_walking(&path).unwrap();
+        let client = YandexMetadataClient::with_test_api_base(format!("http://{address}/v1/disk"));
+        let limiter = MetadataRequestLimiter::new(4);
+        std::thread::scope(|scope| {
+            let (client, limiter) = (&client, &limiter);
+            let first_walk = scope.spawn(move || {
+                walk_yandex_step(
+                    &first_store,
+                    client,
+                    "test-token",
+                    &first,
+                    "disk:/first",
+                    "shared-yandex",
+                    limiter,
+                )
+            });
+            let second_walk = scope.spawn(move || {
+                walk_yandex_step(
+                    &second_store,
+                    client,
+                    "test-token",
+                    &second,
+                    "disk:/second",
+                    "shared-yandex",
+                    limiter,
+                )
+            });
+            started.wait();
+            assert_eq!(peak.load(Ordering::SeqCst), 4);
+            release.wait();
+            assert!(first_walk.join().unwrap().unwrap().complete);
+            assert!(second_walk.join().unwrap().unwrap().complete);
+        });
+        server.join().unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn metadata_request_limiter_is_shared_by_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let limiter = Arc::new(MetadataRequestLimiter::new(4));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Barrier::new(5));
+        let release = Arc::new(Barrier::new(5));
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let (limiter, active, peak, admitted, started, release) = (
+                Arc::clone(&limiter),
+                Arc::clone(&active),
+                Arc::clone(&peak),
+                Arc::clone(&admitted),
+                Arc::clone(&started),
+                Arc::clone(&release),
+            );
+            threads.push(std::thread::spawn(move || {
+                let _permit = limiter.acquire("shared-yandex");
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                if admitted.fetch_add(1, Ordering::SeqCst) < 4 {
+                    started.wait();
+                    release.wait();
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        started.wait();
+        assert_eq!(peak.load(Ordering::SeqCst), 4);
+        release.wait();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    }
 
     #[test]
     fn local_walk_resumes_and_completes() {

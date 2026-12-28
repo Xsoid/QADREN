@@ -33,7 +33,8 @@ use qadren_core::registry::{
 use qadren_core::scenario_planner::{ObservedFile, PlanAction};
 use qadren_core::schedule_dispatch::dispatch_pending_schedule_jobs;
 use qadren_core::snapshot::{
-    walk_local_step, walk_sftp_step, walk_yandex_step, SnapshotError, SnapshotKey, SnapshotStore,
+    walk_local_step, walk_sftp_step, walk_yandex_step, MetadataRequestLimiter, SnapshotError,
+    SnapshotKey, SnapshotStore, WalkingSnapshot,
 };
 use qadren_core::storage_access::{ISPMANAGER, SMB_SHARE, YANDEX_DISK};
 use qadren_core::yandex::{YandexError, YandexMetadataClient};
@@ -2329,8 +2330,17 @@ const RETRY_DELAYS: [i64; 5] = [60, 300, 1_800, 7_200, 43_200];
 /// Pause between the retries after the schedule when the "retry until
 /// success" setting is on.
 const RETRY_FOREVER_DELAY: i64 = 86_400;
-/// Parallel metadata requests for each Yandex Disk snapshot (D-024).
+/// Parallel metadata requests shared by all snapshots of one Yandex Disk
+/// connection (D-024 and D-025).
 const YANDEX_PARALLEL_METADATA: usize = 4;
+/// Snapshot walks that can advance at the same time. SQLite serializes their
+/// short page writes; provider and filesystem metadata reads stay parallel.
+const PARALLEL_SNAPSHOT_WALKS: usize = 4;
+
+fn yandex_metadata_limiter() -> &'static MetadataRequestLimiter {
+    static LIMITER: OnceLock<MetadataRequestLimiter> = OnceLock::new();
+    LIMITER.get_or_init(|| MetadataRequestLimiter::new(YANDEX_PARALLEL_METADATA))
+}
 
 /// The two snapshot keys of a Scenario revision: left and right side, each
 /// with the Scenario selection (D-024 stage 3).
@@ -2391,96 +2401,126 @@ fn run_snapshots_forever(paths: WorkerPaths) {
     }
 }
 
+/// One step of one walking snapshot. Each thread owns its SQLite connection;
+/// metadata requests share the connection-scoped Yandex limiter.
+fn run_snapshot_step(paths: &WorkerPaths, snapshot: &WalkingSnapshot) -> bool {
+    let Ok(store) = SnapshotStore::open_for_walking(&SnapshotStore::path_for(&paths.registry))
+    else {
+        return false;
+    };
+    let result = if snapshot.key.kind == ISPMANAGER {
+        // Without a login from the app the walk waits.
+        if runner()
+            .ispmanager_login(&snapshot.key.connection_id)
+            .is_none()
+        {
+            return false;
+        }
+        match runner().checkout_sftp(paths, &snapshot.key.connection_id) {
+            Ok(connection) => {
+                let result = walk_sftp_step(&store, &connection, &snapshot.key, &snapshot.id);
+                let healthy = !matches!(result, Err(SnapshotError::Transient(_)));
+                runner().checkin_sftp(&snapshot.key.connection_id, connection, healthy);
+                result
+            }
+            Err(code @ ("ispmanager_host_key_unconfirmed" | "ispmanager_host_key_changed")) => {
+                Err(SnapshotError::Blocked(code.into()))
+            }
+            Err(code) => Err(SnapshotError::Transient(code.into())),
+        }
+    } else if snapshot.key.kind == YANDEX_DISK {
+        // Without a token from the app the walk waits.
+        let (Some(token), Ok(client)) = (
+            runner().token(&snapshot.key.connection_id),
+            YandexMetadataClient::new(),
+        ) else {
+            return false;
+        };
+        walk_yandex_step(
+            &store,
+            &client,
+            &token,
+            &snapshot.id,
+            &snapshot.key.root,
+            &snapshot.key.connection_id,
+            yandex_metadata_limiter(),
+        )
+    } else {
+        // An SMB root is walked only while its QADREN mount is present.
+        let ready = Registry::open(&paths.registry)
+            .ok()
+            .and_then(|registry| registry.get(&snapshot.key.connection_id).ok().flatten())
+            .is_some_and(|connection| {
+                qadren_core::storage_access::root_ready(
+                    &connection,
+                    &paths.registry,
+                    Path::new(&snapshot.key.root),
+                )
+            });
+        if !ready {
+            let _ = store.delay(&snapshot.id, "local_connection_unavailable");
+            return false;
+        }
+        walk_local_step(&store, &snapshot.id, Path::new(&snapshot.key.root))
+    };
+    match result {
+        Ok(outcome) => outcome.pages > 0,
+        Err(SnapshotError::Transient(code)) => {
+            eprintln!(
+                "qadren-worker: {} snapshot {} waits: {code}",
+                log_time(),
+                snapshot.id
+            );
+            let _ = store.delay(&snapshot.id, &code);
+            false
+        }
+        Err(SnapshotError::Blocked(code)) if code == "yandex_unauthorized" => {
+            runner().forget_token(&snapshot.key.connection_id);
+            let _ = store.delay(&snapshot.id, &code);
+            false
+        }
+        Err(SnapshotError::Blocked(code)) => {
+            eprintln!(
+                "qadren-worker: {} snapshot {} failed: {code}",
+                log_time(),
+                snapshot.id
+            );
+            let _ = store.fail(&snapshot.id, &code);
+            false
+        }
+        Err(_) => {
+            let _ = store.delay(&snapshot.id, "snapshot_store_unavailable");
+            false
+        }
+    }
+}
+
+fn run_parallel_snapshot_group<T: Sync>(group: &[T], step: impl Fn(&T) -> bool + Sync) -> bool {
+    thread::scope(|scope| {
+        let threads: Vec<_> = group
+            .iter()
+            .map(|snapshot| scope.spawn(|| step(snapshot)))
+            .collect();
+        let mut worked = false;
+        for thread in threads {
+            worked |= thread.join().unwrap_or(false);
+        }
+        worked
+    })
+}
+
 /// One step of each walking snapshot. Returns true when a page was written.
 fn run_snapshot_pass(paths: &WorkerPaths) -> bool {
-    let Ok(store) = SnapshotStore::open(&SnapshotStore::path_for(&paths.registry)) else {
+    let snapshot_path = SnapshotStore::path_for(&paths.registry);
+    let Ok(store) = SnapshotStore::open(&snapshot_path) else {
         return false;
     };
     let Ok(walking) = store.walking(unix_now()) else {
         return false;
     };
-    let client = YandexMetadataClient::new().ok();
     let mut worked = false;
-    for snapshot in walking {
-        let result = if snapshot.key.kind == ISPMANAGER {
-            // Without a login from the app the walk waits.
-            if runner()
-                .ispmanager_login(&snapshot.key.connection_id)
-                .is_none()
-            {
-                continue;
-            }
-            match runner().checkout_sftp(paths, &snapshot.key.connection_id) {
-                Ok(connection) => {
-                    let result = walk_sftp_step(&store, &connection, &snapshot.key, &snapshot.id);
-                    let healthy = !matches!(result, Err(SnapshotError::Transient(_)));
-                    runner().checkin_sftp(&snapshot.key.connection_id, connection, healthy);
-                    result
-                }
-                Err(code @ ("ispmanager_host_key_unconfirmed" | "ispmanager_host_key_changed")) => {
-                    Err(SnapshotError::Blocked(code.into()))
-                }
-                Err(code) => Err(SnapshotError::Transient(code.into())),
-            }
-        } else if snapshot.key.kind == YANDEX_DISK {
-            // Without a token from the app the walk waits.
-            let (Some(token), Some(client)) =
-                (runner().token(&snapshot.key.connection_id), client.as_ref())
-            else {
-                continue;
-            };
-            walk_yandex_step(
-                &store,
-                client,
-                &token,
-                &snapshot.id,
-                &snapshot.key.root,
-                YANDEX_PARALLEL_METADATA,
-            )
-        } else {
-            // An SMB root is walked only while its QADREN mount is present.
-            let ready = Registry::open(&paths.registry)
-                .ok()
-                .and_then(|registry| registry.get(&snapshot.key.connection_id).ok().flatten())
-                .is_some_and(|connection| {
-                    qadren_core::storage_access::root_ready(
-                        &connection,
-                        &paths.registry,
-                        Path::new(&snapshot.key.root),
-                    )
-                });
-            if !ready {
-                let _ = store.delay(&snapshot.id, "local_connection_unavailable");
-                continue;
-            }
-            walk_local_step(&store, &snapshot.id, Path::new(&snapshot.key.root))
-        };
-        match result {
-            Ok(outcome) => worked |= outcome.pages > 0,
-            Err(SnapshotError::Transient(code)) => {
-                eprintln!(
-                    "qadren-worker: {} snapshot {} waits: {code}",
-                    log_time(),
-                    snapshot.id
-                );
-                let _ = store.delay(&snapshot.id, &code);
-            }
-            Err(SnapshotError::Blocked(code)) if code == "yandex_unauthorized" => {
-                runner().forget_token(&snapshot.key.connection_id);
-                let _ = store.delay(&snapshot.id, &code);
-            }
-            Err(SnapshotError::Blocked(code)) => {
-                eprintln!(
-                    "qadren-worker: {} snapshot {} failed: {code}",
-                    log_time(),
-                    snapshot.id
-                );
-                let _ = store.fail(&snapshot.id, &code);
-            }
-            Err(_) => {
-                let _ = store.delay(&snapshot.id, "snapshot_store_unavailable");
-            }
-        }
+    for group in walking.chunks(PARALLEL_SNAPSHOT_WALKS) {
+        worked |= run_parallel_snapshot_group(group, |snapshot| run_snapshot_step(paths, snapshot));
     }
     worked |= build_waiting_plans(paths, &store);
     if !worked {
@@ -5002,7 +5042,22 @@ mod tests {
     use chrono::{Datelike, Timelike};
     use qadren_core::local_fs::LocalFilesystem;
     use qadren_core::model::{ConfirmedFileVersion, JobState, ScenarioReference};
+    use std::sync::{Arc, Barrier};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn snapshot_group_starts_independent_walks_in_parallel() {
+        let started = Arc::new(Barrier::new(3));
+        let worker_barrier = Arc::clone(&started);
+        let worker = thread::spawn(move || {
+            run_parallel_snapshot_group(&["first", "second"], |_| {
+                worker_barrier.wait();
+                true
+            })
+        });
+        started.wait();
+        assert!(worker.join().unwrap());
+    }
 
     #[test]
     fn a_refused_smb_login_is_not_used_again_until_it_changes() {
