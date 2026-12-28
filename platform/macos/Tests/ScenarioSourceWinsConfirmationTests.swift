@@ -21,7 +21,7 @@ private func scenario(
 
 @main
 struct ScenarioSourceWinsConfirmationTests {
-    static func main() {
+    static func main() throws {
         check(
             ScenarioSourceWinsConfirmation.required(
                 existing: nil, confirmed: false,
@@ -76,6 +76,33 @@ struct ScenarioSourceWinsConfirmationTests {
             ),
             "a two-way Scenario uses conflict decisions instead"
         )
+        let source = try StorageRegistryBridge.addISPmanager(name: "Archive fixture", url: "https://panel.example.test/ispmgr")
+        let local = try StorageRegistryBridge.ensureLocalComputer()
+        let root = ProcessInfo.processInfo.environment[QADRENDataLocation.overrideVariable]!
+        let selection = [BackupResource(category: "cron", provider_id: "all", kind: "object", rule: "include")]
+        let id = try StorageRegistryBridge.saveBackupScenario(
+            id: nil, name: "Archive fixture", sourceID: source, destinationID: local,
+            destinationRoot: root + "/copy", sourceRoot: "/home/example", resources: selection,
+            deletionMode: .simple, archiveVolumeBytes: 2_097_152, archiveKeepPrevious: 2
+        )
+        var saved = try StorageRegistryBridge.listScenarios().first { $0.id == id }!
+        check(saved.archive_volume_bytes == 2_097_152 && saved.archiveEnabled, "archive size must cross the Swift/Rust bridge")
+        check(saved.archive_keep_previous == 2, "previous-copy count must cross the bridge")
+        check(saved.usesObjectRun, "archives must use the run action instead of a loose-file plan")
+        try StorageRegistryBridge.saveBackupScenario(
+            id: id, name: saved.name, sourceID: source, destinationID: local,
+            destinationRoot: root + "/copy", sourceRoot: "/home/example", resources: selection,
+            deletionMode: .simple, archiveVolumeBytes: 2_097_152, archiveKeepPrevious: nil
+        )
+        saved = try StorageRegistryBridge.listScenarios().first { $0.id == id }!
+        check(saved.revision == 2 && saved.archiveEnabled && saved.archive_keep_previous == nil, "all copies must encode as explicit null")
+        try StorageRegistryBridge.saveBackupScenario(
+            id: id, name: saved.name, sourceID: source, destinationID: local,
+            destinationRoot: root + "/copy", sourceRoot: "/home/example", resources: selection,
+            deletionMode: .simple
+        )
+        saved = try StorageRegistryBridge.listScenarios().first { $0.id == id }!
+        check(saved.revision == 3 && !saved.archiveEnabled, "disabling archives must persist a new revision")
         print("Scenario source-wins confirmation native tests passed")
     }
 }

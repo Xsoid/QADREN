@@ -1670,7 +1670,7 @@ fn execute_rule_delete(
 
 /// `execute_rule_delete` with a JobStore that the caller holds open.
 #[allow(clippy::too_many_arguments)]
-fn execute_rule_delete_in(
+pub(crate) fn execute_rule_delete_in(
     store: &mut JobStore,
     (scenario_id, scenario_revision): (&str, u64),
     job_id: &str,
@@ -2045,8 +2045,17 @@ pub fn reconcile_local_rule_delete(
         .ok_or(LocalFileCopyError::ScenarioUnavailable)?;
     // Both sides can use one connection. The stored root identity selects
     // the side that the attempt opened.
-    for root in [&scenario.left_root, &scenario.right_root] {
-        let Ok(local) = LocalFilesystem::open(Path::new(root)) else {
+    let mut roots = vec![
+        Path::new(&scenario.left_root),
+        Path::new(&scenario.right_root),
+    ];
+    if registry.scenario_mode(&scenario_id).ok().as_deref() == Some("backup_export") {
+        if let Some(root) = Path::new(&scenario.right_root).parent() {
+            roots.push(root);
+        }
+    }
+    for root in roots {
+        let Ok(local) = LocalFilesystem::open(root) else {
             continue;
         };
         if local_root_identity_key(&local).ok().as_deref() != Some(root_identity.as_str()) {

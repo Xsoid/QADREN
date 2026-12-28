@@ -21,6 +21,18 @@ struct SettingsE2ERegistryTool {
             exit(64)
         }
         guard arguments.count >= 3 else { throw StorageError.operation("usage: settings-e2e-registry COMMAND NAME ...") }
+        if arguments[1] == "setup-archive", arguments.count == 4 {
+            let source = try StorageRegistryBridge.addISPmanager(name: "Archive fixture", url: "https://panel.example.test/ispmgr")
+            let local = try StorageRegistryBridge.ensureLocalComputer()
+            let id = try StorageRegistryBridge.saveBackupScenario(
+                id: nil, name: arguments[2], sourceID: source, destinationID: local,
+                destinationRoot: arguments[3], sourceRoot: "/home/example",
+                resources: [BackupResource(category: "cron", provider_id: "all", kind: "object", rule: "include")],
+                deletionMode: .simple, archiveVolumeBytes: 1_073_741_824
+            )
+            print(id)
+            return
+        }
         if arguments[1] == "setup-scheduled", arguments.count == 9 {
             // One Local connection, a one-way Scenario, and one weekly slot.
             let connection = try StorageRegistryBridge.ensureLocalComputer()

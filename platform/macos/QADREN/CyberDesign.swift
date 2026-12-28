@@ -227,6 +227,8 @@ struct QDCyberRing: View {
     var active = false
     /// A running process without progress: the sweep stops.
     var stalled = false
+    var accessibilityText: String? = nil
+    var showCounts = true
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.qdWindowVisible) private var windowVisible
@@ -267,14 +269,16 @@ struct QDCyberRing: View {
                 Text(percentText)
                     .font(QDCyber.digits(size * 0.34))
                     .foregroundStyle(QDCyber.color(.primaryText, for: colorScheme))
-                Text(total.map { Self.short(done) + "/" + Self.short($0) } ?? "—")
-                    .font(QDCyber.digits(size * 0.17))
-                    .foregroundStyle(QDCyber.color(.mutedText, for: colorScheme))
+                if showCounts {
+                    Text(total.map { Self.short(done) + "/" + Self.short($0) } ?? "—")
+                        .font(QDCyber.digits(size * 0.17))
+                        .foregroundStyle(QDCyber.color(.mutedText, for: colorScheme))
+                }
             }
         }
         .frame(width: size, height: size)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(total.map { "Скопировано \(done) из \($0), ошибок \(failed)" } ?? "Прогресс неизвестен")
+        .accessibilityLabel(accessibilityText ?? (total.map { "Скопировано \(done) из \($0), ошибок \(failed)" } ?? "Прогресс неизвестен"))
     }
 
     /// Tenths below 10%, so that a long run does not read 0% for hours.

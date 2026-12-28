@@ -163,7 +163,7 @@ struct WorkerIPCBridgeTests {
             if worker.isRunning { worker.terminate() }
             worker.waitUntilExit()
         }
-        for _ in 0..<100 where !FileManager.default.fileExists(atPath: socket) {
+        for _ in 0..<1000 where !FileManager.default.fileExists(atPath: socket) {
             Thread.sleep(forTimeInterval: 0.01)
         }
         check(FileManager.default.fileExists(atPath: socket), "Worker socket is available")

@@ -70,7 +70,11 @@ pub enum RegistryError {
 }
 
 /// The Registry schema version that this build writes.
-const SCHEMA_VERSION: i32 = 38;
+const SCHEMA_VERSION: i32 = 41;
+
+mod archive;
+pub(crate) use archive::valid_archive_set_directory;
+pub use archive::{ArchivePublication, ArchiveStaging};
 
 /// Trigger steps that keep `scenario_create_batch_counts` equal to a count
 /// of `scenario_create_batch_children` (D-028 rule 3).
@@ -1164,6 +1168,15 @@ impl Registry {
                  PRAGMA user_version = 38;
                  COMMIT;",
             )?;
+        }
+        if version <= 38 {
+            db.execute_batch(archive::SCHEMA)?;
+        }
+        if version <= 39 {
+            db.execute_batch(archive::RETENTION_SCHEMA)?;
+        }
+        if version <= 40 {
+            db.execute_batch(archive::HUMAN_DIRECTORY_SCHEMA)?;
         }
         Ok(Self { db })
     }
@@ -2362,6 +2375,11 @@ impl Registry {
         if confirmed as u64 == revision {
             return Ok(true);
         }
+        if self.archive_options(scenario_id, revision)?
+            != self.archive_options(scenario_id, confirmed as u64)?
+        {
+            return Ok(false);
+        }
         // (direction, destination connection, destination root, selection)
         type Destination = (String, String, String, Vec<String>);
         let destination = |revision: u64| -> Result<Option<Destination>> {
@@ -3525,6 +3543,9 @@ impl Registry {
             "DELETE FROM file_sync_states WHERE scenario_id=?1",
             "DELETE FROM scenario_revision_selection WHERE scenario_id=?1",
             "DELETE FROM scenario_revision_resources WHERE scenario_id=?1",
+            "DELETE FROM scenario_revision_archives WHERE scenario_id=?1",
+            "DELETE FROM backup_archive_publications WHERE scenario_id=?1",
+            "DELETE FROM backup_archive_staging WHERE scenario_id=?1",
             "DELETE FROM scenario_source_wins_consents WHERE scenario_id=?1",
             "DELETE FROM scenario_automation WHERE scenario_id=?1",
             "DELETE FROM scenario_revisions WHERE scenario_id=?1",
@@ -4553,6 +4574,14 @@ impl Registry {
     /// Create a Backup/export Scenario (D-027 section 5). The source is an
     /// ISPmanager connection; the destination is This Mac or an SMB share.
     pub fn create_backup_scenario(&self, draft: BackupScenarioDraft<'_>) -> Result<String> {
+        self.create_backup_scenario_with_archive(draft, None)
+    }
+
+    pub fn create_backup_scenario_with_archive(
+        &self,
+        draft: BackupScenarioDraft<'_>,
+        archive: Option<crate::archive::ArchiveOptions>,
+    ) -> Result<String> {
         self.validate_backup_draft(&draft)?;
         let files_root = backup_files_root(draft.destination_root);
         let id: String = self
@@ -4577,6 +4606,7 @@ impl Registry {
             ],
         )?;
         insert_backup_revision(&transaction, &id, 1, draft.resources)?;
+        archive::insert_options(&transaction, &id, 1, archive)?;
         transaction.commit()?;
         Ok(id)
     }
@@ -4585,6 +4615,15 @@ impl Registry {
     /// revisions keep their own selection. The source connection does not
     /// change.
     pub fn update_backup_scenario(&self, id: &str, draft: BackupScenarioDraft<'_>) -> Result<u64> {
+        self.update_backup_scenario_with_archive(id, draft, None)
+    }
+
+    pub fn update_backup_scenario_with_archive(
+        &self,
+        id: &str,
+        draft: BackupScenarioDraft<'_>,
+        archive: Option<crate::archive::ArchiveOptions>,
+    ) -> Result<u64> {
         self.validate_backup_draft(&draft)?;
         let files_root = backup_files_root(draft.destination_root);
         let transaction = rusqlite::Transaction::new_unchecked(
@@ -4613,6 +4652,7 @@ impl Registry {
                 row.get(0)
             })?;
         insert_backup_revision(&transaction, id, revision as u64, draft.resources)?;
+        archive::insert_options(&transaction, id, revision as u64, archive)?;
         transaction.commit()?;
         Ok(revision as u64)
     }
@@ -6674,6 +6714,10 @@ mod tests {
                  DROP TABLE scenario_create_batch_counts;
                  ALTER TABLE scenarios DROP COLUMN mode;
                  ALTER TABLE scenario_revisions DROP COLUMN mode;
+                 DROP TABLE scenario_revision_archives;
+                 DROP TABLE backup_archive_destination_versions;
+                 DROP TABLE backup_archive_publications;
+                 DROP TABLE backup_archive_staging;
                  PRAGMA user_version = 25;",
             )
             .unwrap();
@@ -7012,6 +7056,10 @@ mod tests {
                  DROP TRIGGER batch_counts_update;
                  DROP TABLE scenario_create_batch_counts;
                  ALTER TABLE scenario_schedules DROP COLUMN removed;
+                 DROP TABLE scenario_revision_archives;
+                 DROP TABLE backup_archive_destination_versions;
+                 DROP TABLE backup_archive_publications;
+                 DROP TABLE backup_archive_staging;
                  PRAGMA user_version = 35;",
             )
             .unwrap();

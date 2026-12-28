@@ -63,7 +63,11 @@ fn backup_scenario(
     let mode = registry
         .scenario_mode(scenario_id)
         .map_err(|_| LocalFileCopyError::ScenarioUnavailable)?;
-    if mode != "backup_export"
+    if registry
+        .archive_options(scenario_id, scenario_revision)
+        .map_err(|_| LocalFileCopyError::ScenarioUnavailable)?
+        .is_some()
+        || mode != "backup_export"
         || scenario.direction != "left_to_right"
         || !scenario.left_root.starts_with('/')
     {
@@ -593,7 +597,6 @@ pub fn run_ispmanager_database_export(
     if !enabled_local_connection(registry_path, &destination_connection) {
         return Err("local_scenario_connection_unavailable");
     }
-    drop(registry);
     // `files/` is the right root; `databases/` is next to it.
     let root = Path::new(&scenario.right_root)
         .parent()
@@ -695,6 +698,7 @@ pub fn run_ispmanager_database_export(
     // each table (section 7b.11.1). A split database stays split.
     if split_layout(&destination, database, size, SPLIT_FROM_BYTES) {
         return publish_split_dump(
+            &registry,
             registry_path,
             &mut store,
             &destination,
@@ -708,7 +712,7 @@ pub fn run_ispmanager_database_export(
         );
     }
     publish_backup_file(
-        registry_path,
+        (&registry, registry_path),
         &mut store,
         &destination,
         &destination_connection,
@@ -717,6 +721,7 @@ pub fn run_ispmanager_database_export(
         &staging,
         (size, md5),
         &Path::new("databases").join(format!("{database}.sql")),
+        BackupPublishMode::ReplaceCurrent,
         timing,
     )
 }
@@ -757,6 +762,7 @@ fn database_file_job_id(run_id: &str, database: &str, path: &str) -> String {
 /// (owner decision 2026-11-15); in Paranoid mode they stay.
 #[allow(clippy::too_many_arguments)]
 fn publish_split_dump(
+    registry: &Registry,
     registry_path: &Path,
     store: &mut JobStore,
     destination: &LocalFilesystem,
@@ -809,7 +815,7 @@ fn publish_split_dump(
             }
         }
         match publish_backup_file(
-            registry_path,
+            (registry, registry_path),
             store,
             destination,
             destination_connection,
@@ -818,6 +824,7 @@ fn publish_split_dump(
             &dir.join(&file.path),
             (file.bytes, file.md5.clone()),
             &folder.join(&file.path),
+            BackupPublishMode::ReplaceCurrent,
             timing,
         ) {
             Ok(DatabaseExportStatus::Unchanged { .. }) => {}
@@ -835,7 +842,7 @@ fn publish_split_dump(
         return Err("local_root_unavailable");
     }
     let published = publish_backup_file(
-        registry_path,
+        (registry, registry_path),
         store,
         destination,
         destination_connection,
@@ -847,6 +854,7 @@ fn publish_split_dump(
             format!("{:x}", md5::compute(&manifest)),
         ),
         &folder.join(MANIFEST_FILE),
+        BackupPublishMode::ReplaceCurrent,
         timing,
     );
     remove_dir();
@@ -910,7 +918,7 @@ pub fn object_export_job_id(run_id: &str, category: &str, provider_id: &str) -> 
 }
 
 /// The file of one exported object in the copy root (D-027 section 10).
-fn object_target(category: &str, provider_id: &str) -> Option<PathBuf> {
+pub(crate) fn object_target(category: &str, provider_id: &str) -> Option<PathBuf> {
     match category {
         "cron" if provider_id == "all" => Some(PathBuf::from("cron/jobs.json")),
         "ssl" if provider_id == "all" => Some(PathBuf::from("ssl/certificates.json")),
@@ -982,7 +990,6 @@ pub fn run_ispmanager_object_export(
     if !enabled_local_connection(registry_path, &destination_connection) {
         return Err("local_scenario_connection_unavailable");
     }
-    drop(registry);
     let root = Path::new(&scenario.right_root)
         .parent()
         .ok_or("local_root_unavailable")?;
@@ -1010,7 +1017,7 @@ pub fn run_ispmanager_object_export(
         return Err("local_root_unavailable");
     }
     publish_backup_file(
-        registry_path,
+        (&registry, registry_path),
         &mut store,
         &destination,
         &destination_connection,
@@ -1019,8 +1026,15 @@ pub fn run_ispmanager_object_export(
         &staging,
         (content.len() as u64, format!("{:x}", md5::compute(content))),
         &target,
+        BackupPublishMode::ReplaceCurrent,
         &mut DatabaseExportTiming::default(),
     )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackupPublishMode {
+    CreateNew,
+    ReplaceCurrent,
 }
 
 /// Publish one complete private staging file at `target` of the copy root
@@ -1029,8 +1043,8 @@ pub fn run_ispmanager_object_export(
 /// first, then a no-overwrite create or the approved replacement protocol.
 /// A lost proof gives `outcome_unknown`; local reconciliation checks it.
 #[allow(clippy::too_many_arguments)]
-fn publish_backup_file(
-    registry_path: &Path,
+pub(crate) fn publish_backup_file(
+    (registry, registry_path): (&Registry, &Path),
     store: &mut JobStore,
     destination: &LocalFilesystem,
     destination_connection: &str,
@@ -1039,6 +1053,7 @@ fn publish_backup_file(
     staging: &Path,
     (size, md5): (u64, String),
     target: &Path,
+    mode: BackupPublishMode,
     timing: &mut DatabaseExportTiming,
 ) -> Result<DatabaseExportStatus, &'static str> {
     // The same bytes as the destination file give no effect.
@@ -1048,7 +1063,7 @@ fn publish_backup_file(
     };
     let target_text = target.to_string_lossy().into_owned();
     let replace = match destination.stat(target) {
-        Ok(entry) if entry.is_directory => {
+        Ok(entry) if entry.is_directory || mode == BackupPublishMode::CreateNew => {
             remove_staging();
             return Err("target_exists");
         }
@@ -1118,17 +1133,25 @@ fn publish_backup_file(
         let _ = std::fs::remove_file(staging);
         Err(code)
     };
-    if !enabled_local_connection(registry_path, destination_connection) {
+    if !crate::storage_access::connection_id_ready(registry, registry_path, destination_connection)
+    {
         return fail_before_effect(store, "local_scenario_connection_unavailable");
     }
-    match destination.create_directory_tree(target.parent().unwrap_or(Path::new(""))) {
+    let parent = target.parent().unwrap_or(Path::new(""));
+    let directories = if parent.as_os_str().is_empty() {
+        Ok(0)
+    } else {
+        destination.create_directory_tree(parent)
+    };
+    match directories {
         Ok(_) => {}
         Err(LocalError::OutcomeUnknown(_)) => return Err("outcome_unknown"),
         Err(_) => return fail_before_effect(store, "local_root_unavailable"),
     }
-    let Ok(mut input) = std::fs::File::open(staging) else {
+    let Ok(input) = std::fs::File::open(staging) else {
         return fail_before_effect(store, "local_root_unavailable");
     };
+    let mut input = crate::archive::VerifiedReader::new(input, size, &md5);
     let published = if replace {
         destination.create_from_reader_to_replace(target, &mut input)
     } else {
@@ -1506,6 +1529,7 @@ mod tests {
             let mut store = JobStore::open(&self.jobs_path).unwrap();
             let destination = LocalFilesystem::open(&self.copy).unwrap();
             publish_split_dump(
+                &Registry::open(&self.registry_path).unwrap(),
                 &self.registry_path,
                 &mut store,
                 &destination,

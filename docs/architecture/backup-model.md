@@ -38,11 +38,11 @@ The Worker may continue permitted local work when the Controller is unavailable.
 An ISPmanager 6 source uses the Scenario mode **Backup/export** ([D-027](../decisions/D-027-ispmanager-backup-source.md) section 5). It uses the same Scenario revisions, Scenario Runs, stored plans, batch children, durable attempts, schedules, and Worker as synchronization. There is no second scheduler or executor.
 
 - The mode is one-way, from the panel to a Local Filesystem or SMB destination root. ISPmanager is never a destination. The connector makes no remote mutation.
-- The destination is one current copy. Each data type has its own subfolder (`files/`, `databases/`, `cron/`, `dns/`, `mail/`, `sites/`, `ssl/`, `ftp/`, `accounts/`, `php/`). `manifest.json` records the last run.
+- The destination is one current copy. The optional [multi-volume archive representation](backup-archives.md) stores all selected objects as one split TAR/GZIP stream with a revision-bound volume limit. Without it, each data type has its own subfolder (`files/`, `databases/`, `cron/`, `dns/`, `mail/`, `sites/`, `ssl/`, `ftp/`, `accounts/`, `php/`). `manifest.json` records the last run.
 - `files/` is a mirror of the selected source scope under the deletion mode of the revision. A panel object file (for example `dns/<zone>.json` or `ssl/<certificate>.pem`) is replaced when it changes. It is not deleted when its object goes away.
 - The selection is a typed list of resources, not a list of paths. An empty selection means nothing.
 - Each panel object has a durable result in the run: `created`, `updated`, `unchanged`, `failed`, or `cancelled`. A failed object keeps its earlier file, and the run is `failed`.
-- The mode adds no BackupSet, no generations, and no retention.
+- Archive mode can retain a configured number of previous complete archive sets, or all sets. Separate-file copies have no retention. Neither representation adds a BackupSet or per-file version history.
 
 ## Adapter boundary
 

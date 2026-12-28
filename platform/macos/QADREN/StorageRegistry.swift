@@ -238,12 +238,15 @@ struct ScenarioEntry: Decodable, Identifiable {
     var mode: String = "sync"
     /// The typed selection of a Backup/export Scenario revision.
     var resources: [BackupResource] = []
+    var archive_volume_bytes: UInt64?
+    var archive_keep_previous: UInt32?
+    var archiveEnabled: Bool { archive_volume_bytes != nil }
 
     var isBackup: Bool { mode == "backup_export" }
-    /// A Backup/export revision with databases and no file rule: it has no
-    /// file plan, and a run dumps the databases only (D-027 section 7b).
-    var databasesOnly: Bool {
-        isBackup && !resources.contains { $0.category == "files" && $0.rule == "include" }
+    /// An archive or metadata-only Backup/export uses one object run,
+    /// without a loose-file plan (D-027).
+    var usesObjectRun: Bool {
+        isBackup && (archiveEnabled || !resources.contains { $0.category == "files" && $0.rule == "include" })
     }
 }
 
@@ -574,6 +577,36 @@ enum QADRENUserMessage {
             "Файлы в сценарии не выбраны, но очистить папку files не удалось полностью. Дампы баз сняты. Подробности — в журнале фоновой службы."
         case "databases_failed":
             "Не удалось сохранить одну или несколько баз или настроек хостинга (Cron, DNS, почта). Остальное скопировано; прежние копии этих объектов не изменены."
+        case "archive_use_run":
+            "Для архива нажмите «Запустить». Содержимое сравнивается после сборки; отдельного плана файлов нет."
+        case "archive_cleanup_waiting":
+            "Новый архив проверен и опубликован. Режим «Параноик» сохранил прежние тома. Для автоматической очистки выберите «Простая синхронизация» и запустите сценарий снова."
+        case "archive_outcome_unknown":
+            "Результат записи архива пока не подтверждён. Фоновая служба проверит выполненные операции; повторная запись не запускается вслепую."
+        case "archive_source_changed":
+            "Содержимое файла изменилось во время чтения. Архив не опубликован. Повторите запуск после завершения изменений на сервере."
+        case "archive_source_read_failed":
+            "Чтение файла прервано. Проверьте соединение и доступность источника. Архив не опубликован."
+        case "archive_input_failed":
+            "Не удалось добавить выбранный путь в архив. Проверьте имена и совпадения путей в источнике. Архив не опубликован."
+        case "archive_source_missing":
+            "Файл исчез после обхода сервера. Архив не опубликован; предыдущая копия сохранена."
+        case "archive_source_access_denied":
+            "Сервер отказал в чтении выбранного файла. Проверьте права доступа. Архив не опубликован."
+        case "ispmanager_source_unavailable":
+            "Не удалось прочитать данные сервера. Проверьте соединение и доступность источника."
+        case "archive_source_special_file":
+            "Выбранный путь содержит символическую ссылку или специальный файл. Исключите его из копии."
+        case "archive_write_failed", "archive_staging_unavailable":
+            "Не удалось подготовить архив. Проверьте доступность назначения и свободное место для старого архива, новых томов и временного дампа базы."
+        case "archive_target_exists", "archive_root_changed", "archive_destination_changed", "archive_verification_failed":
+            "Состояние назначения изменилось или проверка архива не прошла. Запуск остановлен; проверьте назначение и журнал операций."
+        case "archive_cleanup_failed":
+            "Новый архив опубликован, но очистка прежних томов не завершена. Проверьте доступ к назначению."
+        case "archive_source_limit":
+            "Выбор превышает предел обхода: миллион путей или 256 уровней. Разделите его на несколько сценариев."
+        case "archive_stop_requested":
+            "Останавливаем сборку архива и завершаем текущую операцию записи."
         case "backup_without_files":
             "В сценарии не выбраны файлы: план файлов не нужен. Нажмите «Запустить»."
         case "ispmanager_database_refused":
@@ -767,10 +800,24 @@ enum StorageRegistryBridge {
     static func saveBackupScenario(
         id: String?, name: String, sourceID: String, destinationID: String,
         destinationRoot: String, sourceRoot: String, resources: [BackupResource],
-        deletionMode: ScenarioDeletionMode
+        deletionMode: ScenarioDeletionMode, archiveVolumeBytes: UInt64? = nil,
+        archiveKeepPrevious: UInt32? = 0
     ) throws -> String {
         let database = try path
-        let json = String(decoding: try JSONEncoder().encode(resources), as: UTF8.self)
+        struct Selection: Encodable {
+            let resources: [BackupResource]
+            let archive_volume_bytes: UInt64?
+            let archive_keep_previous: UInt32?
+            enum CodingKeys: String, CodingKey { case resources, archive_volume_bytes, archive_keep_previous }
+            func encode(to encoder: Encoder) throws {
+                var container = encoder.container(keyedBy: CodingKeys.self)
+                try container.encode(resources, forKey: .resources)
+                try container.encode(archive_volume_bytes, forKey: .archive_volume_bytes)
+                // Explicit null means all previous copies; absence is legacy input.
+                try container.encode(archive_keep_previous, forKey: .archive_keep_previous)
+            }
+        }
+        let json = String(decoding: try JSONEncoder().encode(Selection(resources: resources, archive_volume_bytes: archiveVolumeBytes, archive_keep_previous: archiveKeepPrevious)), as: UTF8.self)
         let result: NewConnection = try database.withCString { db in
             try (id ?? "").withCString { id in
                 try name.withCString { name in

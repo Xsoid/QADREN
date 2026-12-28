@@ -85,3 +85,7 @@ The menu must quickly report health and actual values for active/waiting/attenti
 - Monitoring/edit switch: no dirty layout loss, add and remove widget instances (several instances of one type are permitted), undo/redo and recovery.
 - 0 jobs, many jobs, auth failure, offline, unknown, consent, conflict: correct semantics, no false numbers/ETA.
 - No focus loss on refresh; keyboard, contrast, and Reduced Motion are verified. VoiceOver support is out of scope.
+
+## Archive progress
+
+The Scenario widget uses its existing progress ring for the current archive stage. Show the visited object count and an indeterminate ring during scanning. Show measured stage percentages for file packing, object exports, and verified volume publication. The headline identifies the stage. Connection setup and manifest finalization stay indeterminate. Do not present a stage percentage as overall completion or a time estimate. VoiceOver names the stage and its measured progress.

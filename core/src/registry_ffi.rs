@@ -290,8 +290,11 @@ pub extern "C" fn qadren_scenarios_list(path: *const c_char) -> *mut c_char {
             let retry_until_success = db.scenario_retry_until_success(&item.id)?;
             let mode = db.scenario_mode(&item.id)?;
             let resources = db.backup_resources(&item.id, item.revision)?;
+            let archive_volume_bytes = db.archive_options(&item.id, item.revision)?;
             entries.push(json!({
                 "mode": mode, "resources": resources,
+                "archive_volume_bytes": archive_volume_bytes.map(|options| options.volume_bytes()),
+                "archive_keep_previous": archive_volume_bytes.and_then(|options| options.keep_previous()),
                 "id": item.id, "name": item.name, "left_connection_id": item.left_connection_id,
                 "left_root": item.left_root, "right_connection_id": item.right_connection_id,
                 "right_root": item.right_root, "direction": item.direction, "enabled": item.enabled,
@@ -305,7 +308,8 @@ pub extern "C" fn qadren_scenarios_list(path: *const c_char) -> *mut c_char {
 }
 
 /// Create (empty `id`) or change a Backup/export Scenario (D-027 section 5).
-/// `resources` is a JSON array of `{category, provider_id, kind}`.
+/// `resources` accepts the legacy resource array or an object with
+/// `resources` and optional validated `archive_volume_bytes`.
 #[no_mangle]
 pub extern "C" fn qadren_scenarios_save_backup(
     path: *const c_char,
@@ -340,9 +344,29 @@ pub extern "C" fn qadren_scenarios_save_backup(
     else {
         return output(json!({"ok":false,"error":"invalid_input"}));
     };
-    let Ok(resources) = serde_json::from_str::<Vec<crate::registry::BackupResource>>(&resources)
-    else {
+    let Ok(selection) = serde_json::from_str::<BackupSelectionInput>(&resources) else {
         return output(json!({"ok":false,"error":"invalid_selection"}));
+    };
+    let (resources, archive) = match selection {
+        BackupSelectionInput::Legacy(resources) => (resources, None),
+        BackupSelectionInput::Configured {
+            resources,
+            archive_volume_bytes,
+            archive_keep_previous,
+        } => (
+            resources,
+            archive_volume_bytes.map(|volume| {
+                crate::archive::ArchiveOptions::from(volume).with_retention(
+                    archive_keep_previous.unwrap_or_else(|| {
+                        if deletion_mode == crate::model::DeletionMode::Simple {
+                            Some(0)
+                        } else {
+                            None
+                        }
+                    }),
+                )
+            }),
+        ),
     };
     with_registry(path, |db| {
         let draft = crate::registry::BackupScenarioDraft {
@@ -357,15 +381,34 @@ pub extern "C" fn qadren_scenarios_save_backup(
         // The editor showed "the source always wins" before this save, and
         // the user confirmed it (D-027 section 5.1).
         if id.is_empty() {
-            let id = db.create_backup_scenario(draft)?;
+            let id = db.create_backup_scenario_with_archive(draft, archive)?;
             db.confirm_scenario_source_wins(&id, 1)?;
             Ok(json!({"id": id}))
         } else {
-            let revision = db.update_backup_scenario(&id, draft)?;
+            let revision = db.update_backup_scenario_with_archive(&id, draft, archive)?;
             db.confirm_scenario_source_wins(&id, revision)?;
             Ok(json!({"id": id}))
         }
     })
+}
+
+fn deserialize_archive_retention<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<u32>>, D::Error> {
+    Option::<u32>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+#[serde(deny_unknown_fields)]
+enum BackupSelectionInput {
+    Legacy(Vec<crate::registry::BackupResource>),
+    Configured {
+        resources: Vec<crate::registry::BackupResource>,
+        archive_volume_bytes: Option<crate::archive::ArchiveVolumeBytes>,
+        #[serde(default, deserialize_with = "deserialize_archive_retention")]
+        archive_keep_previous: Option<Option<u32>>,
+    },
 }
 
 #[no_mangle]
@@ -1893,6 +1936,53 @@ mod tests {
         assert!(listed["data"][0]["credential_ref"].is_null());
         unsafe { qadren_registry_free_string(listed_pointer) };
         std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn backup_archive_input_checks_limits_and_keeps_legacy_arrays() {
+        assert!(matches!(
+            serde_json::from_str::<BackupSelectionInput>("[]").unwrap(),
+            BackupSelectionInput::Legacy(_)
+        ));
+        for value in ["0", "-1", "1048575", "1099511627777", "1.5", "\"1048576\""] {
+            let json = format!("{{\"resources\":[],\"archive_volume_bytes\":{value}}}");
+            assert!(
+                serde_json::from_str::<BackupSelectionInput>(&json).is_err(),
+                "{json}"
+            );
+        }
+        assert!(serde_json::from_str::<BackupSelectionInput>(
+            r#"{"resources":[],"archive_volume_bytes":1048576}"#
+        )
+        .is_ok());
+        assert!(serde_json::from_str::<BackupSelectionInput>(
+            r#"{"resources":[],"archive_volme_bytes":1048576}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn archive_retention_distinguishes_legacy_all_and_count() {
+        for (field, expected) in [
+            ("", None),
+            (",\"archive_keep_previous\":null", Some(None)),
+            (",\"archive_keep_previous\":0", Some(Some(0))),
+            (",\"archive_keep_previous\":2", Some(Some(2))),
+        ] {
+            let json = format!("{{\"resources\":[],\"archive_volume_bytes\":1048576{field}}}");
+            let BackupSelectionInput::Configured {
+                archive_keep_previous,
+                ..
+            } = serde_json::from_str(&json).unwrap()
+            else {
+                panic!("expected configured input")
+            };
+            assert_eq!(archive_keep_previous, expected);
+        }
+        for value in ["-1", "1.5", "4294967296", "\"all\""] {
+            let json = format!("{{\"resources\":[],\"archive_volume_bytes\":1048576,\"archive_keep_previous\":{value}}}");
+            assert!(serde_json::from_str::<BackupSelectionInput>(&json).is_err());
+        }
     }
 
     #[test]

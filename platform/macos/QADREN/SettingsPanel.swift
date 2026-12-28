@@ -351,7 +351,7 @@ struct SettingsPanelView: View {
     private func saveBackupScenario(
         _ name: String, _ sourceID: String, _ destinationID: String,
         _ destinationRoot: String, _ sourceRoot: String, _ resources: [BackupResource],
-        _ deletionMode: ScenarioDeletionMode
+        _ deletionMode: ScenarioDeletionMode, _ archiveVolumeBytes: UInt64?, _ archiveKeepPrevious: UInt32?
     ) -> String? {
         do {
             let resolvedDestination = destinationID == "local-computer"
@@ -361,7 +361,7 @@ struct SettingsPanelView: View {
             try StorageRegistryBridge.saveBackupScenario(
                 id: editedScenario?.id, name: name, sourceID: sourceID,
                 destinationID: resolvedDestination, destinationRoot: destinationRoot,
-                sourceRoot: sourceRoot, resources: resources, deletionMode: deletionMode
+                sourceRoot: sourceRoot, resources: resources, deletionMode: deletionMode, archiveVolumeBytes: archiveVolumeBytes, archiveKeepPrevious: archiveKeepPrevious
             )
             scenarios.refresh()
             connections.refresh()
@@ -1813,12 +1813,12 @@ private struct ScenariosSettingsView: View {
                                       : isLocalScenario(scenario)
                                       ? "Настроить расписания сценария"
                                       : "Настроить расписания. Вход в Яндекс фоновая служба получает от QADREN: после перезапуска Mac запуск ждёт, пока вы откроете QADREN")
-                            if scenario.databasesOnly {
+                            if scenario.usesObjectRun {
                                 // D-027 section 7b: a dump is taken again in each run and
                                 // compared with the copy after it, so there is no plan.
-                                Label("План не нужен", systemImage: "cylinder.split.1x2")
+                                Label("План не нужен", systemImage: scenario.archiveEnabled ? "archivebox" : "cylinder.split.1x2")
                                     .foregroundStyle(.secondary)
-                                    .help("В сценарии не выбраны файлы, только базы и настройки хостинга. Каждый запуск читает их заново и сравнивает с копией: одинаковый файл не перезаписывается. Запустите сценарий кнопкой «Запустить».")
+                                    .help(scenario.archiveEnabled ? "Каждый запуск собирает архив выбранных объектов. Одинаковый комплект не перезаписывается. Нажмите «Запустить»." : "В сценарии не выбраны файлы, только базы и настройки хостинга. Каждый запуск читает их заново и сравнивает с копией: одинаковый файл не перезаписывается. Запустите сценарий кнопкой «Запустить».")
                             } else {
                                 Button("Проверить план") { previewScenario(scenario) }
                                     .disabled(!isSupportedScenario(scenario))
@@ -1902,6 +1902,11 @@ private struct ScenariosSettingsView: View {
 
     private func scenarioScopeSummary(_ scenario: ScenarioEntry) -> String {
         if scenario.isBackup {
+            if scenario.archiveEnabled {
+                let cleanup = scenario.archive_keep_previous.map { "предыдущих копий: \($0)" }
+                    ?? "сохраняются все предыдущие копии"
+                return "Резервная копия: многотомный архив · " + cleanup
+            }
             let deletions = scenario.deletion_mode == ScenarioDeletionMode.simple.rawValue
                 ? "удаления: простая синхронизация" : "удаления: параноик"
             return "Резервная копия: одна актуальная копия по типам данных · " + deletions
@@ -2012,7 +2017,7 @@ private struct ScenarioDryRunView: View {
                         loadPlan()
                     }
                 }
-                    .disabled(isLoading || scenario.databasesOnly)
+                    .disabled(isLoading || scenario.usesObjectRun)
             }
             Text("Кнопка читает только имена, размеры и MD5 выбранных объектов на обеих сторонах. Она не открывает содержимое, не создаёт Job и не передаёт файлы. Большая папка на Яндекс Диске читается долго, иногда десятки минут.")
                 .font(.callout).foregroundStyle(.secondary)
@@ -2026,10 +2031,10 @@ private struct ScenarioDryRunView: View {
             if let skippedNotice {
                 SettingsNotice(text: skippedNotice, symbol: "link")
             }
-            if scenario.databasesOnly {
+            if scenario.usesObjectRun {
                 SettingsEmptyState(
-                    title: "Плана файлов нет",
-                    detail: "В сценарии не выбраны файлы, только базы и настройки хостинга. Каждый запуск читает их заново, поэтому план не нужен: запустите сценарий кнопкой «Запустить».",
+                    title: scenario.archiveEnabled ? "Многотомный архив" : "Плана файлов нет",
+                    detail: scenario.archiveEnabled ? "Запустите сценарий кнопкой «Запустить». Worker прочитает выбранные объекты, соберёт тома и проверит их перед обновлением копии." : "В сценарии не выбраны файлы, только базы и настройки хостинга. Каждый запуск читает их заново, поэтому план не нужен: запустите сценарий кнопкой «Запустить».",
                     symbol: "cylinder.split.1x2"
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -3556,17 +3561,20 @@ private struct ScenarioEditorView: View {
 
 /// Editor of a Backup/export Scenario (D-027 section 5): an ISPmanager
 /// source with a typed selection and a This Mac or SMB destination. It has
-/// no direction, no deletion rule, and no replacement.
+/// one-way direction, a deletion rule, and an optional archive representation.
 private struct BackupScenarioEditorView: View {
     let sources: [StorageEntry]
     var initialSourceID: String?
     let destinations: [StorageEntry]
     let scenario: ScenarioEntry?
-    let save: (String, String, String, String, String, [BackupResource], ScenarioDeletionMode) -> String?
+    let save: (String, String, String, String, String, [BackupResource], ScenarioDeletionMode, UInt64?, UInt32?) -> String?
     let removeScenario: (String) -> String?
     let cancel: () -> Void
     /// Simple synchronization is the default (owner decision 2026-11-02).
     @State private var deletionMode = ScenarioDeletionMode.simple
+    @State private var archiveEnabled = false
+    @State private var volumeMiB = "1024"
+    @State private var previousCopies = "0"
     @State private var confirmRule = false
     @State private var name = ""
     @State private var sourceID = ""
@@ -3632,23 +3640,73 @@ private struct BackupScenarioEditorView: View {
                     ISPmanagerSettingsPanel(connection: source, selection: $selection, home: home)
                         .id(source.id + "-settings")
                 }
-                ScenarioDeletionModeBox(
-                    mode: deletionMode,
-                    bidirectional: false,
-                    networkDrive: destinations.first { $0.id == destinationID }?.adapter == "smb_share",
-                    choose: { deletionMode = $0 }
-                )
-                Label("В папке назначения хранится одна актуальная копия: подпапки по типам данных (files, databases, mailboxes, cron…) и файл manifest.json. Каждый запуск обновляет их. Пустой выбор — ничего не копируется.", systemImage: "square.stack.3d.down.right")
-                    .font(.caption).foregroundStyle(.secondary)
+                GroupBox("Формат резервной копии") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ChoiceCards(
+                            options: [
+                                .init(value: false, title: "Отдельные файлы",
+                                      detail: "Обновлять файлы, дампы баз и настройки в папках назначения.", symbol: "doc.on.doc"),
+                                .init(value: true, title: "Многотомный архив",
+                                      detail: "Собирать выбранные данные в один архив с ограничением размера тома.", symbol: "archivebox"),
+                            ],
+                            selection: archiveEnabled,
+                            choose: { archiveEnabled = $0 }
+                        )
+                        if archiveEnabled {
+                            HStack {
+                                Text("Максимальный размер тома")
+                                TextField("1024", text: $volumeMiB)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 110)
+                                    .accessibilityLabel("Размер тома в МиБ")
+                                Text("МиБ")
+                            }
+                            Text("1 МиБ = 1 048 576 байт. Допустимо от 1 до 1 048 576 МиБ; последний том может быть меньше.")
+                                .font(.caption).foregroundStyle(.secondary)
+                            if archiveVolumeBytes == nil {
+                                Text("Введите целое число от 1 до 1 048 576.").font(.caption).foregroundStyle(.red)
+                            }
+                            Text("Один комплект содержит выбранные файлы, базы и настройки. Для восстановления нужны все тома по порядку: их объединяют и распаковывают как tar.gz. QADREN не выполняет восстановление.")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Text("Новый комплект записывается и проверяется до замены manifest.json. На диске должно хватать места для прежнего и нового комплектов и временного дампа базы.")
+                                .font(.caption).foregroundStyle(.secondary)
+                            HStack {
+                                Text("Хранить предыдущие копии")
+                                ArchiveRetentionField(value: $previousCopies)
+                                    .frame(width: 110)
+                            }
+                            Text("0 — только текущая копия. Каждая копия хранится со всеми томами. Лишние старые копии удаляются после проверки новой: в Корзину, если она доступна, иначе навсегда.")
+                                .font(.caption).foregroundStyle(.secondary)
+                            if !retentionIsValid {
+                                Text("Введите неотрицательное целое число или выберите «Все».")
+                                    .font(.caption).foregroundStyle(.red)
+                            }
+                        }
+                        Text("При переключении режима прежние обычные файлы или архивы остаются в назначении. Удалите ненужную копию вручную после проверки новой.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
-                // D-027 section 5.6a: `files/` is a mirror of the source scope.
-                Label("Папка files повторяет сервер: всё, чего нет в выбранных папках на сервере, удаляется из неё — также исключённые и снятые с выбора файлы и файлы, которые положили туда вручную. Удалённое попадает в Корзину, если она есть на томе назначения.", systemImage: "arrow.triangle.2.circlepath")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if !selection.contains(where: { $0.category == "files" && $0.rule == "include" }) && deletionMode == .simple {
-                    Label("Файлы не выбраны: при запуске всё содержимое папки files удаляется — папки целиком, в Корзину, если она есть на томе назначения.", systemImage: "exclamationmark.triangle")
-                        .font(.caption).foregroundStyle(.orange)
+                }
+                if !archiveEnabled {
+                    ScenarioDeletionModeBox(
+                        mode: deletionMode,
+                        bidirectional: false,
+                        networkDrive: destinations.first { $0.id == destinationID }?.adapter == "smb_share",
+                        choose: { deletionMode = $0 }
+                    )
+                    Label("В папке назначения хранится одна актуальная копия: подпапки по типам данных (files, databases, mailboxes, cron…) и файл manifest.json. Каждый запуск обновляет их. Пустой выбор — ничего не копируется.", systemImage: "square.stack.3d.down.right")
+                        .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    // D-027 section 5.6a: `files/` is a mirror of the source scope.
+                    Label("Папка files повторяет сервер: всё, чего нет в выбранных папках на сервере, удаляется из неё — также исключённые и снятые с выбора файлы и файлы, которые положили туда вручную. Удалённое попадает в Корзину, если она есть на томе назначения.", systemImage: "arrow.triangle.2.circlepath")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !selection.contains(where: { $0.category == "files" && $0.rule == "include" }) && deletionMode == .simple {
+                        Label("Файлы не выбраны: при запуске всё содержимое папки files удаляется — папки целиком, в Корзину, если она есть на томе назначения.", systemImage: "exclamationmark.triangle")
+                            .font(.caption).foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Label("Копируются файлы и папки (в том числе письма), базы MySQL, задания Cron, настройки сайтов, SSL-сертификаты с цепочками, FTP, DNS-зоны, настройки почты, лимиты тарифа и PHP.", systemImage: "info.circle")
                     .font(.caption).foregroundStyle(.secondary)
@@ -3683,7 +3741,11 @@ private struct BackupScenarioEditorView: View {
                 destinationRoot = scenario.right_root.hasSuffix("/files")
                     ? String(scenario.right_root.dropLast("/files".count)) : scenario.right_root
                 selection = Set(scenario.resources)
+                home = scenario.left_root
                 deletionMode = ScenarioDeletionMode(rawValue: scenario.deletion_mode) ?? .simple
+                archiveEnabled = scenario.archiveEnabled
+                previousCopies = scenario.archiveEnabled ? (scenario.archive_keep_previous.map(String.init) ?? "Все") : "0"
+                volumeMiB = String((scenario.archive_volume_bytes ?? 1_073_741_824) / 1_048_576)
             } else {
                 sourceID = initialSourceID ?? sources.first?.id ?? ""
                 destinationID = destinations.first?.id ?? ""
@@ -3695,6 +3757,7 @@ private struct BackupScenarioEditorView: View {
         !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !sourceID.isEmpty && !destinationID.isEmpty && !destinationRoot.isEmpty
             && !home.isEmpty
+            && (!archiveEnabled || (archiveVolumeBytes != nil && retentionIsValid))
             && selection.contains { $0.rule == "include" && (!isFile($0) || isInsideHome($0)) }
     }
 
@@ -3705,6 +3768,12 @@ private struct BackupScenarioEditorView: View {
     }
 
     private var ruleText: String {
+        if archiveEnabled {
+            let cleanup = archiveKeepPrevious.map {
+                "Предыдущих копий сверх текущей остаётся: \($0). Более старые комплекты удаляются только после проверки нового: в Корзину, если она доступна, иначе безвозвратно."
+            } ?? "Все предыдущие копии сохраняются."
+            return "Выбранные объекты записываются одним многотомным архивом. Размер тома — до \(volumeMiB) МиБ. manifest.json в выбранной папке заменяется после проверки всех томов. \(cleanup) При переключении с обычной копии прежние файлы остаются."
+        }
         let deletions = deletionMode == .simple
             ? "Файл, удалённый на сервере внутри выбранной папки, удаляется и в копии без вопроса."
             : "Каждое удаление в копии будет ждать вашего подтверждения."
@@ -3718,7 +3787,20 @@ private struct BackupScenarioEditorView: View {
     private func commit() {
         // File rules outside the home folder are not part of this source.
         let inside = selection.filter { !isFile($0) || isInsideHome($0) }
-        error = save(name, sourceID, destinationID, destinationRoot, home, Array(inside), deletionMode)
+        error = save(name, sourceID, destinationID, destinationRoot, home, Array(inside), deletionMode, archiveEnabled ? archiveVolumeBytes : nil, archiveKeepPrevious)
+    }
+
+    private var keepsAllCopies: Bool {
+        previousCopies.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "все"
+    }
+    private var archiveKeepPrevious: UInt32? {
+        UInt32(previousCopies.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+    private var retentionIsValid: Bool { keepsAllCopies || archiveKeepPrevious != nil }
+
+    private var archiveVolumeBytes: UInt64? {
+        guard let value = UInt64(volumeMiB), (1...1_048_576).contains(value) else { return nil }
+        return value * 1_048_576
     }
 }
 
@@ -3933,7 +4015,7 @@ private struct ISPmanagerFilePanel: View {
                         .labelStyle(.iconOnly).buttonStyle(.borderless)
                 }
             }
-            Text("Папка копируется целиком, также новые файлы в ней. Снимите галочку внутри выбранной папки, чтобы исключить объект со всем содержимым. Исключённое не копируется, а его прежняя копия удаляется из папки files.")
+            Text("Выбранная папка включает новые файлы в ней. Снимите галочку внутри неё, чтобы исключить объект со всем содержимым. Исключённое не входит в актуальную копию. Правила очистки прежних данных указаны ниже.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -4206,7 +4288,7 @@ private struct ISPmanagerSettingsPanel: View {
                 Text("Каждый объект — один файл JSON в копии: cron/jobs.json, ssl/certificates.json и ssl/<сертификат>.pem, ftp/users.json, accounts/limits.json, php/runtime.json, sites/<сайт>.json, dns/<зона>.json, mail/<домен>.json. QADREN только читает списки панели. Задания Cron не запускаются. Пароли, закрытые ключи и письма в эти файлы не попадают; файлы сайтов копируются через выбор файлов выше.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("Письма хранятся на сервере как файлы, в папке email/<домен> домашней папки. «Письма» у домена добавляет эту папку в выбор файлов выше: письма копируются в files/email/<домен> вместе с файлами, по одному файлу на письмо, и при следующих запусках копируются только новые.")
+                Text("Письма хранятся на сервере как файлы, в папке email/<домен> домашней папки. «Письма» у домена добавляет эту папку в выбор файлов выше: каждое выбранное письмо становится файлом в files/email/<домен>. В архивном режиме эти файлы входят в общий многотомный комплект.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -4752,6 +4834,50 @@ private struct ISPmanagerTableRules: View {
             failure = text
         case let .failure(.transport(transport)):
             failure = transport.message(port: settings.ssh_port)
+        }
+    }
+}
+
+/// One native editable choice: common counts, all, or an exact nonnegative count.
+private struct ArchiveRetentionField: NSViewRepresentable {
+    @Binding var value: String
+    func makeCoordinator() -> Coordinator { Coordinator(value: $value) }
+    func makeNSView(context: Context) -> NSComboBox {
+        let view = NSComboBox()
+        view.addItems(withObjectValues: ["0", "1", "2", "3", "4", "5", "Все"])
+        view.isEditable = true
+        view.completes = false
+        view.delegate = context.coordinator
+        view.target = context.coordinator
+        view.action = #selector(Coordinator.commit(_:))
+        view.setAccessibilityLabel("Хранить предыдущие копии")
+        return view
+    }
+    func updateNSView(_ view: NSComboBox, context: Context) {
+        context.coordinator.value = $value
+        if view.stringValue != value { view.stringValue = value }
+    }
+    final class Coordinator: NSObject, NSComboBoxDelegate {
+        var value: Binding<String>
+        init(value: Binding<String>) { self.value = value }
+        private func synchronize(_ view: NSComboBox) {
+            value.wrappedValue = view.stringValue
+        }
+        @objc func commit(_ sender: NSComboBox) {
+            synchronize(sender)
+        }
+        func controlTextDidChange(_ notification: Notification) {
+            guard let view = notification.object as? NSComboBox else { return }
+            synchronize(view)
+        }
+        func controlTextDidEndEditing(_ notification: Notification) {
+            guard let view = notification.object as? NSComboBox else { return }
+            synchronize(view)
+        }
+        func comboBoxSelectionDidChange(_ notification: Notification) {
+            guard let view = notification.object as? NSComboBox,
+                  let selected = view.objectValueOfSelectedItem as? String else { return }
+            value.wrappedValue = selected
         }
     }
 }

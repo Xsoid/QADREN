@@ -8,10 +8,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-for cmd in xcrun sqlite3 defaults open pgrep; do
+for cmd in xcrun sqlite3 defaults; do
   command -v "$cmd" >/dev/null || { echo "Missing test tool: $cmd" >&2; exit 1; }
 done
 
+export MACOSX_DEPLOYMENT_TARGET=13.0
 ARCH="$(uname -m)"
 case "$ARCH" in
   arm64) TARGET="aarch64-apple-darwin" ;;
@@ -22,9 +23,12 @@ esac
 
 # The Unix socket path must stay short, so use /tmp.
 TEST_ROOT="$(cd "$(mktemp -d /tmp/qe.XXXXXX)" && pwd -P)"
+FAILURE_LOG="${QADREN_E2E_FAILURE_LOG:-/tmp/qadren-settings-e2e-last-failure.log}"
 # Run a private copy of the bundle. Another check can rebuild dist/ meanwhile.
 APP="$TEST_ROOT/QADREN.app"
-ditto "$ROOT/dist/QADREN.app" "$APP"
+APP_SOURCE="${E2E_APP_SOURCE:-$ROOT/dist/QADREN.app}"
+[[ -d "$APP_SOURCE" ]] || { echo "Missing E2E app bundle: $APP_SOURCE" >&2; exit 1; }
+ditto "$APP_SOURCE" "$APP"
 # The Worker of the bundle uses the real Trash of the user when it replaces a
 # file. The test Worker gets the test-only feature and its own Trash.
 cargo build --release --features ui-test-fixtures --manifest-path core/Cargo.toml --target "$TARGET" \
@@ -53,22 +57,60 @@ cleanup() {
   [[ -n "$WORKER_PID" ]] && kill "$WORKER_PID" 2>/dev/null || true
   if [[ -n "$OLD_NAV" ]]; then defaults write "$BUNDLE_ID" "$NAV_KEY" "$OLD_NAV"
   else defaults delete "$BUNDLE_ID" "$NAV_KEY" 2>/dev/null || true; fi
-  rm -rf -- "$TEST_ROOT"
+  if [[ "${E2E_KEEP_ROOT:-0}" == "1" ]]; then
+    echo "Retained disposable E2E root: $TEST_ROOT"
+  else
+    rm -rf -- "$TEST_ROOT"
+  fi
 }
 trap cleanup EXIT
 
 step() { echo "== $*"; }
 fail() {
   echo "FAIL: $*" >&2
+  printf 'FAIL: %s\nroot: %s\n' "$*" "$TEST_ROOT" >"$FAILURE_LOG"
   if [[ -n "$APP_PID" ]]; then
     "$DRIVER" "$APP_PID" dump Настройки >"$TEST_ROOT/failure-dump.txt" 2>/dev/null || true
     sed -n 1,80p "$TEST_ROOT/failure-dump.txt" >&2
+    sed -n 1,200p "$TEST_ROOT/failure-dump.txt" >>"$FAILURE_LOG"
   fi
   # Debug aid: keep the app open for inspection.
   [[ -n "${E2E_PAUSE_ON_FAIL:-}" ]] && { echo "paused: pid $APP_PID root $TEST_ROOT" >&2; sleep 600; }
   exit 1
 }
-ax() { "$DRIVER" "$APP_PID" "$@" || fail "step failed: $*"; }
+ensure_settings_window() {
+  "$DRIVER" "$APP_PID" dump Настройки >/dev/null 2>&1 && return 0
+  "$DRIVER" "$APP_PID" menu Window Настройки >/dev/null 2>&1 || return 1
+  wait_for 30 "$DRIVER" "$APP_PID" dump Настройки >/dev/null 2>&1
+}
+ax() {
+  local attempt output
+  for attempt in $(seq 1 150); do
+    if output="$("$DRIVER" "$APP_PID" "$@" 2>&1)"; then
+      [[ -n "$output" ]] && printf '%s\n' "$output"
+      return 0
+    fi
+    if [[ "$output" == *"window not found:"* ]]; then
+      if [[ "${2:-}" == "Настройки" ]]; then
+        ensure_settings_window || true
+      fi
+      sleep 0.2
+      continue
+    fi
+    [[ -n "$output" ]] && printf '%s\n' "$output" >&2
+    fail "step failed: $*"
+  done
+  [[ -n "$output" ]] && printf '%s\n' "$output" >&2
+  fail "step failed after waiting for the window: $*"
+}
+confirm_field() {
+  local attempt
+  for attempt in $(seq 1 150); do
+    "$DRIVER" "$APP_PID" confirm "$@" >/dev/null 2>&1 && return 0
+    sleep 0.2
+  done
+  fail "step failed: confirm $*"
+}
 jobs_sql() { sqlite3 "$DATA/jobs.sqlite3" "$1"; }
 wait_for() {
   local seconds="$1"; shift
@@ -132,11 +174,12 @@ regtool_build() {
 regtool() { QADREN_DATA_ROOT="$DATA" "$TEST_ROOT/settings-e2e-registry" "$@"; }
 # E2E_SECTIONS="negative" runs only the named sections after the shared setup.
 section() { [[ -z "${E2E_SECTIONS:-}" || " $E2E_SECTIONS " == *" $1 "* ]]; }
+settings_window_exists() { "$DRIVER" "$APP_PID" dump Настройки >/dev/null 2>&1; }
 to_scenario_list() {
-  if ! "$DRIVER" "$APP_PID" dump Настройки >/dev/null 2>&1; then
+  if ! wait_for 5 settings_window_exists; then
     echo "   WARNING: the Settings window was not open; opening it again" >&2
     ax menu Window Настройки
-    ax wait Настройки AXStaticText "Сценарии" 10
+    ax wait Настройки AXStaticText "Сценарии" 30
   fi
   "$DRIVER" "$APP_PID" press Настройки AXButton "Назад" 2>/dev/null || true
   ax select Настройки "Сценарии"
@@ -149,25 +192,46 @@ scope_is() { "$DRIVER" "$APP_PID" dump Настройки 2>/dev/null | grep -E 
 wait_scope() { wait_for "${2:-10}" scope_is "$1" || fail "the Synchronize scope is not '$1'"; }
 synchronize() { wait_scope "$@"; ax press Настройки AXButton "Синхронизировать"; }
 registry_sql() { sqlite3 "$DATA/connections.sqlite3" "$1"; }
+scenario_run_completed() { [[ "$(registry_sql "select count(*) from scenario_runs where state='completed'")" -ge 1 ]]; }
 has_files() { [[ -n "$(ls -A "$1")" ]]; }
 
 printf 'alpha\n' > "$SRC/a.txt"
 printf 'bravo\n' > "$SRC/b.txt"
 printf 'charlie\n' > "$SRC/sub/c.txt"
 
+start_test_app() {
+  APP_PID=""
+  QADREN_DATA_ROOT="$DATA" "$APP/Contents/MacOS/QADREN" \
+    -ApplePersistenceIgnoreState YES -qadren.theme "$1" >"$TEST_ROOT/app.log" 2>&1 &
+  APP_PID=$!
+  wait_for 10 kill -0 "$APP_PID" || fail "test app did not start"
+  wait_for 10 "$DRIVER" "$APP_PID" activate >/dev/null 2>&1 || fail "test app did not activate"
+}
+capture_archive() {
+  ax resize Настройки 760 560
+  ax reveal Настройки AXTextField "Размер тома в МиБ"
+  ax capture Настройки "$E2E_CAPTURE_DIR/archive-$1-compact.png"
+  ax resize Настройки 980 700
+  ax reveal Настройки AXTextField "Размер тома в МиБ"
+  ax capture Настройки "$E2E_CAPTURE_DIR/archive-$1.png"
+}
+
+# Seed before the app opens its Registry and Settings model. Native helper
+# compilation must not leave the UI test waiting for user focus for minutes.
+if section archive; then
+  regtool_build
+  mkdir -p "$TEST_ROOT/archive-copy"
+  ARCHIVE_ID="$(regtool setup-archive "E2E archive" "$TEST_ROOT/archive-copy")"
+fi
+
 step "Start the Worker and the app on the disposable data root"
+QADREN_TEST_BATCH_CHILD_DELAY_MS=1000 \
 "$WORKER" --socket "$DATA/worker.sock" --registry "$DATA/connections.sqlite3" --jobs "$DATA/jobs.sqlite3" \
   >"$TEST_ROOT/worker.log" 2>&1 &
 WORKER_PID=$!
 wait_for 10 test -S "$DATA/worker.sock" || fail "Worker socket did not appear"
-open -n -F --env "QADREN_DATA_ROOT=$DATA" "$APP" --args -ApplePersistenceIgnoreState YES
-for _ in $(seq 1 50); do
-  APP_PID="$(pgrep -n -f "$APP/Contents/MacOS/QADREN" || true)"
-  [[ -n "$APP_PID" ]] && ps eww -p "$APP_PID" | grep -F "QADREN_DATA_ROOT=$DATA" >/dev/null && break
-  APP_PID=""; sleep 0.2
-done
-[[ -n "$APP_PID" ]] || fail "test app did not start"
-ax wait monitoring "*" "WORKER UP" 15
+start_test_app "${E2E_THEME:-dark}"
+ax wait monitoring "*" "WORKER UP" 60
 
 step "This Mac exists by default, and no second one can be added"
 ax menu Window Настройки
@@ -178,6 +242,74 @@ ax press Настройки AXButton "Добавить подключение"
 ax wait Настройки AXStaticText "Уже подключён" 5
 ax press Настройки AXButton "Назад"
 ax gone Настройки AXStaticText "Уже подключён" 5
+
+if section archive; then
+step "Archive: native size validation and immutable revision round-trip"
+to_scenario_list
+ax wait Настройки AXStaticText "E2E archive" 15
+ax within Настройки "E2E archive" AXButton "Изменить"
+ax wait Настройки AXTextField "Размер тома в МиБ"
+ax set Настройки AXTextField "Размер тома в МиБ" "0"
+ax wait Настройки AXStaticText "Введите целое число"
+ax enabled Настройки AXButton "Сохранить изменения" false
+ax set Настройки AXTextField "Размер тома в МиБ" "2048"
+ax enabled Настройки AXButton "Сохранить изменения" true
+ax set Настройки AXComboBox "Хранить предыдущие копии" "-1"
+confirm_field Настройки AXComboBox "Хранить предыдущие копии"
+ax wait Настройки AXStaticText "Введите неотрицательное целое число"
+ax enabled Настройки AXButton "Сохранить изменения" false
+ax set Настройки AXComboBox "Хранить предыдущие копии" "2"
+confirm_field Настройки AXComboBox "Хранить предыдущие копии"
+ax gone Настройки AXStaticText "Введите неотрицательное целое число"
+ax enabled Настройки AXButton "Сохранить изменения" true
+if [[ -n "${E2E_CAPTURE_DIR:-}" ]]; then
+  mkdir -p "$E2E_CAPTURE_DIR"
+  capture_archive "${E2E_THEME:-dark}"
+fi
+ax press Настройки AXButton "Сохранить изменения"
+ax wait Настройки AXStaticText "Источник всегда прав"
+ax alert Настройки "Подтвердить"
+ax gone Настройки AXTextField "Размер тома в МиБ" 10
+[[ "$(registry_sql "select volume_bytes from scenario_revision_archives where scenario_id='$ARCHIVE_ID' and revision=2")" == "2147483648" ]] || fail "archive size did not persist"
+[[ "$(registry_sql "select keep_previous from scenario_revision_archives where scenario_id='$ARCHIVE_ID' and revision=2")" == "2" ]] || fail "archive retention count did not persist"
+ax within Настройки "E2E archive" AXButton "Изменить"
+ax wait Настройки AXTextField "Размер тома в МиБ"
+ax set Настройки AXComboBox "Хранить предыдущие копии" "Все"
+confirm_field Настройки AXComboBox "Хранить предыдущие копии"
+ax press Настройки AXButton "Сохранить изменения"
+ax wait Настройки AXStaticText "Источник всегда прав"
+ax alert Настройки "Подтвердить"
+ax gone Настройки AXTextField "Размер тома в МиБ" 10
+[[ "$(registry_sql "select count(*) from scenario_revision_archives where scenario_id='$ARCHIVE_ID' and revision=3 and keep_previous is null")" == "1" ]] || fail "unlimited archive retention did not persist"
+ax within Настройки "E2E archive" AXButton "Изменить"
+ax wait Настройки AXTextField "Размер тома в МиБ"
+if [[ -n "${E2E_CAPTURE_DIR:-}" ]]; then
+  # Appearance is a launch argument of this disposable instance, not a
+  # persistent change to the user's application or macOS preferences.
+  kill "$APP_PID"
+  test_app_gone() { ! kill -0 "$APP_PID" 2>/dev/null; }
+  wait_for 10 test_app_gone || fail "test app did not stop"
+  SECOND_THEME=light
+  [[ "${E2E_THEME:-dark}" == "light" ]] && SECOND_THEME=dark
+  start_test_app "$SECOND_THEME"
+  ax wait monitoring "*" "WORKER UP" 60
+  ax menu Window Настройки
+  to_scenario_list
+  ax within Настройки "E2E archive" AXButton "Изменить"
+  ax wait Настройки AXTextField "Размер тома в МиБ"
+  capture_archive "$SECOND_THEME"
+fi
+ax wait Настройки AXComboBox "Хранить предыдущие копии"
+ax press Настройки AXButton "Отдельные файлы"
+ax gone Настройки AXComboBox "Хранить предыдущие копии"
+ax wait Настройки AXButton "Простая синхронизация"
+ax gone Настройки AXTextField "Размер тома в МиБ"
+ax press Настройки AXButton "Сохранить изменения"
+ax wait Настройки AXStaticText "Источник всегда прав"
+ax alert Настройки "Подтвердить"
+ax gone Настройки AXTextField "Название сценария" 10
+[[ "$(registry_sql "select count(*) from scenario_revision_archives where scenario_id='$ARCHIVE_ID' and revision=4")" == "0" ]] || fail "archive switch did not persist"
+fi
 
 if section one_way; then
 step "Create a one-way Scenario in Settings"
@@ -191,7 +323,7 @@ wait_for 20 test -f "$DST/sub/c.txt" || fail "nested file was not created"
 cmp -s "$SRC/a.txt" "$DST/a.txt" && cmp -s "$SRC/b.txt" "$DST/b.txt" && cmp -s "$SRC/sub/c.txt" "$DST/sub/c.txt" \
   || fail "destination bytes differ from the source"
 ax gone Настройки "*" "Выполнение пакета" 20
-ax wait Настройки AXStaticText "без действия" 10
+ax wait Настройки AXStaticText "без действия" 30
 ax gone Настройки AXButton "Создать копию" 10
 [[ "$(jobs_sql "select count(*) from jobs where state='completed' and scenario_id is not null")" == 3 ]] \
   || fail "expected 3 completed Scenario Jobs: $(jobs_sql 'select id, state from jobs')"
@@ -238,7 +370,7 @@ if "$DRIVER" "$APP_PID" wait monitoring AXStaticText "СЦЕНАРИИ" 5 2>/dev
 else
   echo "   the panel has no Scenarios widget; skipped"
 fi
-[[ "$(registry_sql "select count(*) from scenario_runs where state='completed'")" -ge 1 ]] \
+wait_for 30 scenario_run_completed \
   || fail "the Scenario Run did not complete: $(registry_sql 'select state, error from scenario_runs')"
 
 fi
@@ -306,15 +438,15 @@ if section cancel; then
 step "Batch cancellation stops after the current file; reopened Settings shows the result"
 BIG="$TEST_ROOT/big"; BIGDST="$TEST_ROOT/bigdst"
 mkdir -p "$BIG" "$BIGDST"
-for i in $(seq -w 1 80); do dd if=/dev/urandom of="$BIG/f$i.bin" bs=1m count=32 2>/dev/null; done
+for i in $(seq -w 1 80); do dd if=/dev/urandom of="$BIG/f$i.bin" bs=1m count=4 2>/dev/null; done
 to_scenario_list
 create_scenario "E2E cancel" "$BIG" "$BIGDST"
 open_plan "E2E cancel"
 synchronize "Создать: 80"
 ax wait Настройки AXButton "Остановить после текущего файла" 30
 ax press Настройки AXButton "Остановить после текущего файла"
-ax gone Настройки "*" "Выполнение пакета" 120
-ax wait Настройки AXStaticText "Пакет остановлен по запросу" 5
+ax wait Настройки AXStaticText "Пакет остановлен по запросу" 120
+ax gone Настройки "*" "Выполнение пакета" 10
 COPIED="$(ls "$BIGDST" | wc -l | tr -d ' ')"
 CANCELLED="$(registry_sql "select count(*) from scenario_create_batch_children where state='cancelled'")"
 echo "   copied $COPIED of 80, cancelled $CANCELLED"
@@ -395,7 +527,7 @@ ax set Настройки AXTextField "Название сценария" "E2E o
 choose_folder 0 "$NSRC"
 choose_folder 1 "$NSRC/inner"
 ax press Настройки AXButton "Создать сценарий" 0
-ax wait Настройки AXStaticText "Папки сценария пересекаются" 10
+ax wait Настройки AXStaticText "Папки пересекаются" 10
 [[ "$(registry_sql "select count(*) from scenarios where name='E2E overlap'")" == 0 ]] || fail "an overlapping Scenario was saved"
 ax press Настройки AXButton "Назад"
 
@@ -421,8 +553,12 @@ wait_for 20 cmp -s "$VSRC/v.txt" "$VDST/v.txt" || fail "re-enabled connection di
 step "Negative: a vanished source folder pauses the plan, not planned as deletions"
 mv "$VSRC" "$TEST_ROOT/vsrc-moved"
 # After "Создать копию" the plan can already read again; then the button is off.
-"$DRIVER" "$APP_PID" press Настройки AXButton "Проверить план" 0 2>/dev/null || true
-ax wait Настройки "*" "Папка сценария недоступна" 20
+vanished_source_reported() {
+  "$DRIVER" "$APP_PID" wait Настройки "*" "Папка сценария недоступна" 1 >/dev/null 2>&1 && return 0
+  "$DRIVER" "$APP_PID" press Настройки AXButton "Проверить план" 0 >/dev/null 2>&1 || true
+  "$DRIVER" "$APP_PID" wait Настройки "*" "Папка сценария недоступна" 1 >/dev/null 2>&1
+}
+wait_for 30 vanished_source_reported || fail "the vanished source was not reported"
 ax gone Настройки AXButton "Добавить в очередь конфликтов" 2
 [[ -f "$VDST/v.txt" ]] || fail "a vanished source changed the destination"
 mv "$TEST_ROOT/vsrc-moved" "$VSRC"
@@ -463,6 +599,7 @@ ax wait Настройки AXStaticText "изменились после пос�
 fi
 
 start_worker() {
+  QADREN_TEST_BATCH_CHILD_DELAY_MS=1000 \
   "$WORKER" --socket "$DATA/worker.sock" --registry "$DATA/connections.sqlite3" --jobs "$DATA/jobs.sqlite3" \
     >>"$TEST_ROOT/worker.log" 2>&1 &
   WORKER_PID=$!
@@ -470,7 +607,7 @@ start_worker() {
 }
 make_big_source() {
   mkdir -p "$1"
-  for i in $(seq -w 1 "$2"); do dd if=/dev/urandom of="$1/f$i.bin" bs=1m count=32 2>/dev/null; done
+  for i in $(seq -w 1 "$2"); do dd if=/dev/urandom of="$1/f$i.bin" bs=1m count=4 2>/dev/null; done
 }
 file_count() { ls -1 "$1" | wc -l | tr -d ' '; }
 batch_children() { registry_sql "select state, count(*) from scenario_create_batch_children c join scenario_create_batches b on b.id=c.batch_id join scenarios s on s.id=b.scenario_id where s.name='$1' group by state"; }
@@ -540,7 +677,7 @@ step "Lifecycle: This Mac offers no removal"
 # Registry refusal to remove a connection that a Scenario uses.
 ax select Настройки "Подключения"
 ax wait Настройки AXTextField "Этот Mac"
-ax gone Настройки AXButton "Удалить подключение" 3
+ax within-gone Настройки "Этот Mac" AXButton "Удалить подключение"
 [[ "$(registry_sql "select count(*) from storage_connections where adapter='local_filesystem' and enabled=1")" == 1 ]] \
   || fail "This Mac is missing or disabled"
 

@@ -106,3 +106,11 @@ Use the same palette/typography/logo/navigation focus, but **less glow**, more n
 - Scenario parameters correspond to real Core capabilities and revisions; no fake Run/Save/Provider copy.
 - After closing, the monitoring state is not reset, and the service does not change state.
 - Keyboard, system controls, and min-size 760×560 work. VoiceOver support is out of scope.
+
+## Backup archive controls
+
+The Backup/export editor has a Copy format group. Two existing choice cards select either Separate files or Multi-volume archive for all selected resources. Only archive mode shows volume size and retention. A native text field specifies the maximum compressed volume size in whole MiB (1 through 1,048,576; default 1024). One editable native combo box selects the count of previous copies: common counts, All, or a typed nonnegative 32-bit integer. Zero keeps only the current copy; All has no count limit. Invalid input shows an inline error and disables Save. The new revision requires the source-wins confirmation.
+
+The archive editor does not show the loose-file deletion cards. It explains that a retained copy includes every volume and that excess older sets are removed only after the new copy is verified. The confirmation states the count and deletion effects. Separate-files mode retains its existing Simple/Paranoid deletion control. Changing representation retains the prior representation and requires manual removal after the new copy is checked.
+
+The group explains that all volumes are needed for recovery, that QADREN does not restore them, and that staging needs additional destination space. Archive Scenarios use Run instead of the loose-file Plan action. Monitoring shows one archive subsystem and never presents unfinished assembly as a completed backup. See the [archive contract](../architecture/backup-archives.md).

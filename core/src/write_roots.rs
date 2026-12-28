@@ -26,6 +26,15 @@ pub fn scenario_roots(
     scenario: &Scenario,
     adapter: impl Fn(&str) -> Option<String>,
 ) -> Vec<ScenarioRoot> {
+    let backup_root = (adapter(&scenario.left_connection_id).as_deref()
+        == Some(crate::storage_access::ISPMANAGER))
+    .then(|| {
+        Path::new(&scenario.right_root)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+    .flatten();
+    let right_root = backup_root.as_ref().unwrap_or(&scenario.right_root);
     let (left_writes, right_writes) = match scenario.direction.as_str() {
         "left_to_right" => (false, true),
         "right_to_left" => (true, false),
@@ -37,11 +46,7 @@ pub fn scenario_roots(
             &scenario.left_root,
             left_writes,
         ),
-        (
-            &scenario.right_connection_id,
-            &scenario.right_root,
-            right_writes,
-        ),
+        (&scenario.right_connection_id, right_root, right_writes),
     ]
     .into_iter()
     .map(|(connection, root, write)| {
@@ -143,6 +148,32 @@ mod tests {
                 .to_owned(),
             )
         })
+    }
+
+    #[test]
+    fn backup_lock_covers_archive_database_and_manifest_siblings() {
+        let mut backup = scenario("/home/source", "/backup/files", "left_to_right");
+        backup.left_connection_id = "panel".into();
+        let backup_roots = scenario_roots(&backup, |id| {
+            Some(
+                if id == "panel" {
+                    "ispmanager"
+                } else {
+                    "local_filesystem"
+                }
+                .into(),
+            )
+        });
+        for destination in ["/backup/archives", "/backup/databases", "/backup"] {
+            assert!(conflict(
+                &backup_roots,
+                &roots("/elsewhere", destination, "left_to_right")
+            ));
+        }
+        assert!(!conflict(
+            &backup_roots,
+            &roots("/home/source", "/other-copy", "left_to_right")
+        ));
     }
 
     #[test]

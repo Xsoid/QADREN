@@ -6,6 +6,8 @@ Release 1 uses one bundled local Worker process. The Worker is the only process 
 
 The local transport uses a private Unix domain socket below the QADREN Application Support directory. It has no TCP listener, HTTP endpoint, remote discovery, cloud credential transport, or cross-user access.
 
+Each accepted connection uses blocking reads and writes with a 500 ms socket timeout. This permits a request to arrive after acceptance or in multiple writes. The listening socket remains nonblocking. An idle client cannot hold the IPC thread indefinitely.
+
 ## Ownership
 
 The Worker owns Job execution, reconciliation, scheduling, pause state, and destructive decisions. SwiftUI may request status, queue operations, pause, resume, stop, pending decisions, and an explicit decision. SwiftUI must not open a second executor or schedule timer.

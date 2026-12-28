@@ -512,6 +512,17 @@ enum WorkerIPC {
     }
 }
 
+/// Core progress of the current archive stage. It is not a time estimate.
+struct WorkerArchiveProgress: Decodable, Equatable {
+    let stage: String
+    let completed: UInt64
+    let total: UInt64?
+    var fraction: Double? {
+        guard let total, total > 0 else { return nil }
+        return min(1, Double(completed) / Double(total))
+    }
+}
+
 /// What the database step of a run does now.
 struct WorkerDatabaseProgress: Decodable, Equatable {
     let run_id: String
@@ -524,4 +535,5 @@ struct WorkerDatabaseProgress: Decodable, Equatable {
     let total: Int
     /// SQL bytes of the current dump so far.
     let bytes: UInt64
+    var archive: WorkerArchiveProgress? = nil
 }

@@ -49,7 +49,7 @@ Worker, storage, schedule, Keychain, or Scenario behavior.
 
 Each native test script sets `QADREN_DATA_ROOT` to its own temporary directory. A test never opens the real data root: an open of the real Registry by a newer build migrates it, and the Worker of the older build then cannot open it.
 
-`scripts/test-macos-settings-e2e.sh` drives the rendered Settings window through macOS Accessibility. It starts the built app and a local Worker on a disposable data root. The app reads the data root from the `QADREN_DATA_ROOT` environment variable, so the run does not change the user's Registry, JobStore, or files. The script needs a logged-in session and Accessibility permission for the process that runs it. Do not use the Mac while the script runs: a click or key press in a test window changes the result. Without Accessibility permission the script exits with status 77 (`BLOCKED`). The opt-in section `E2E_SECTIONS=fileprovider` needs `FP_SOURCE`, an owner-approved provider folder with evicted placeholders, and `FP_ORIG`, local copies of the same bytes. The caller creates and removes these test files. `QADREN_AGENT_TEST=1 bash scripts/test-macos-worker-agent.sh` proves the LaunchAgent: registration, Worker operation after Quit, a scheduled run while the app is closed, restart by launchd after a kill, and unregister. It uses a test copy of the app with its own bundle identifier and service label on a disposable data root, and it always unregisters the service. Without the variable the script reports `SKIPPED`. The opt-in section `E2E_SECTIONS=schedule` waits for real wall-clock schedule slots and takes about 10 minutes. It needs the app under test in front, so nobody may use the Mac during the run. Run `python3 -m json.tool docs/design/tokens.json >/dev/null` when the token file changes. Native checks require a supported Mac.
+`scripts/test-macos-settings-e2e.sh` drives the rendered Settings window through macOS Accessibility. It starts the built app and a local Worker on a disposable data root. The app reads the data root from the `QADREN_DATA_ROOT` environment variable, so the run does not change the user's Registry, JobStore, or files. The script needs a logged-in session and Accessibility permission for the process that runs it. Do not use the Mac while the script runs: a click or key press in a test window changes the result. Without Accessibility permission the script exits with status 77 (`BLOCKED`). The section `E2E_SECTIONS=archive` checks archive-size validation, confirmation, and revision persistence in the native editor with a synthetic disconnected panel. The opt-in section `E2E_SECTIONS=fileprovider` needs `FP_SOURCE`, an owner-approved provider folder with evicted placeholders, and `FP_ORIG`, local copies of the same bytes. The caller creates and removes these test files. `QADREN_AGENT_TEST=1 bash scripts/test-macos-worker-agent.sh` proves the LaunchAgent: registration, Worker operation after Quit, a scheduled run while the app is closed, restart by launchd after a kill, and unregister. It uses a test copy of the app with its own bundle identifier and service label on a disposable data root, and it always unregisters the service. Without the variable the script reports `SKIPPED`. The opt-in section `E2E_SECTIONS=schedule` waits for real wall-clock schedule slots and takes about 10 minutes. It needs the app under test in front, so nobody may use the Mac during the run. Run `python3 -m json.tool docs/design/tokens.json >/dev/null` when the token file changes. Native checks require a supported Mac.
 
 ## Publication and release evidence
 
@@ -76,3 +76,14 @@ push alone does not require this full profile.
 
 Evidence from real user storage contains no names, paths, counts, or sizes of
 user data ([data safety](../policies/data-safety.md)).
+
+### Archive filesystem flush check
+
+The default Core suite skips the mounted-filesystem archive checks. To run it, set `QADREN_TEST_ARCHIVE_ROOT` to an existing disposable directory on the target filesystem, then run:
+
+```bash
+cargo test --manifest-path core/Cargo.toml archive_volumes_finish_on_configured_filesystem -- --ignored
+cargo test --manifest-path core/Cargo.toml archive_retention_on_configured_filesystem -- --ignored
+```
+
+The test creates synthetic archive volumes in its own child directory, verifies restored bytes and a private manifest write, and removes that child directory. The retention check publishes three synthetic multi-volume copies, keeps the current and one previous complete set with manifests, and verifies that the oldest set is removed. Run these checks on SMB to verify the macOS flush fallback and complete-set cleanup. Do not put real storage paths or output about user content in shared evidence.

@@ -51,12 +51,12 @@ pub fn sync_file(file: &std::fs::File) -> std::io::Result<()> {
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test, feature = "ui-test-fixtures"))]
 static TRASH_OVERRIDE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
 
-/// Debug builds only: use `directory` as the Trash of every volume, so that
-/// Worker tests never touch the real Trash of the user.
-#[cfg(debug_assertions)]
+/// Debug, unit-test, and UI-fixture builds only: use `directory` as the Trash
+/// of every volume, so that tests never touch the real Trash of the user.
+#[cfg(any(debug_assertions, test, feature = "ui-test-fixtures"))]
 #[doc(hidden)]
 pub fn override_trash_directory_for_tests(directory: PathBuf) {
     if let Ok(mut value) = TRASH_OVERRIDE.write() {
@@ -1416,7 +1416,7 @@ impl LocalFilesystem {
         if let Some(directory) = tests::TEST_TRASH.with(|value| value.borrow().clone()) {
             return secure::root(&directory).map(Some);
         }
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, test, feature = "ui-test-fixtures"))]
         if let Some(directory) = TRASH_OVERRIDE.read().ok().and_then(|value| value.clone()) {
             return secure::root(&directory).map(Some);
         }

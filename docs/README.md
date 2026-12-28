@@ -6,6 +6,7 @@ Read [D-018: Local-first priorities](decisions/D-018-local-first-priorities.md) 
 |---|---|
 | System design | [Architecture overview](architecture/overview.md) |
 | Scenario and Job model | [Synchronization model](architecture/backup-model.md) |
+| Backup archive representation | [Multi-volume archives](architecture/backup-archives.md) |
 | Storage connections | [Storage adapters](architecture/storage-adapters.md) |
 | Local Worker | [Local Worker runtime](architecture/local-worker-runtime.md) |
 | Product decisions | [Decision record](decisions/README.md) |

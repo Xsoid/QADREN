@@ -1,10 +1,13 @@
 //! QADREN bootstrap: platform-independent core, with a tiny versioned C ABI.
 //! No network, disk or cloud activity is performed by this bootstrap core.
 
+pub mod archive;
+pub mod archive_execution;
 pub mod automation;
 pub mod capabilities;
 pub mod confirmation;
 pub mod ispmanager;
+pub mod ispmanager_archive;
 pub mod ispmanager_execution;
 pub mod ispmanager_ffi;
 pub mod ispmanager_sftp;

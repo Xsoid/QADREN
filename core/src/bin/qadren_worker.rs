@@ -915,9 +915,19 @@ fn ensure_smb_mounts(
     None
 }
 
+#[path = "worker/archive.rs"]
+mod archive;
+
 fn advance_scenario_run(paths: &WorkerPaths, run: &ScenarioRun) -> Result<(), String> {
     let registry =
         Registry::open(&paths.registry).map_err(|_| "registry_unavailable".to_string())?;
+    // Cancellation must not be overwritten by a mount or lock wait.
+    if run.waiting_reason.as_deref() == Some("archive_stop_requested") {
+        if archive::advance(paths, &registry, run, false)? {
+            finish_run_job(paths, &run.id)?;
+        }
+        return Ok(());
+    }
     // An SMB endpoint is mounted before a plan or an effect. While it stays
     // absent the run waits; the Core mount gate still checks each effect.
     if let Some(reason) = ensure_smb_mounts(paths, &registry, &run.scenario) {
@@ -947,14 +957,24 @@ fn advance_scenario_run(paths: &WorkerPaths, run: &ScenarioRun) -> Result<(), St
                 run.scenario.revision,
             )
             .is_some_and(|connection| runner().ispmanager_login(&connection).is_none());
-    let finished = match run.state.as_str() {
-        "planning" => advance_planning_run(paths, &registry, run, needs_sign_in)?,
-        "executing" => advance_executing_run(paths, &registry, run, needs_sign_in)?,
-        _ => false,
+    let archived = registry
+        .archive_options(&run.scenario.scenario_id, run.scenario.revision)
+        .map_err(|_| "registry_unavailable".to_string())?
+        .is_some();
+    let finished = if archived {
+        archive::advance(paths, &registry, run, needs_sign_in)?
+    } else {
+        match run.state.as_str() {
+            "planning" => advance_planning_run(paths, &registry, run, needs_sign_in)?,
+            "executing" => advance_executing_run(paths, &registry, run, needs_sign_in)?,
+            _ => false,
+        }
     };
     drop(registry);
     if finished {
-        write_backup_manifest(paths, &run.id);
+        if !archived {
+            write_backup_manifest(paths, &run.id);
+        }
         finish_run_job(paths, &run.id)?;
     }
     Ok(())
@@ -1393,6 +1413,8 @@ struct DatabaseProgress {
     total: usize,
     /// SQL bytes of the current dump so far.
     bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive: Option<qadren_core::archive::ArchiveProgress>,
 }
 
 fn database_progress() -> &'static Mutex<HashMap<String, DatabaseProgress>> {
@@ -1431,6 +1453,7 @@ fn set_object_progress(
                 index,
                 total,
                 bytes,
+                archive: None,
             },
         );
 }
@@ -2532,6 +2555,16 @@ fn build_waiting_plans(paths: &WorkerPaths, store: &SnapshotStore) -> bool {
 /// Start the snapshots of a Scenario revision and a plan that waits for
 /// them (D-024 stage 4).
 fn start_plan(paths: &WorkerPaths, request: &Request) -> serde_json::Value {
+    if let (Some(id), Some(revision)) = (request.scenario_id.as_deref(), request.scenario_revision)
+    {
+        match Registry::open(&paths.registry)
+            .and_then(|registry| registry.archive_options(id, revision))
+        {
+            Ok(Some(_)) => return serde_json::json!({"ok":false,"status":"archive_use_run"}),
+            Ok(None) => {}
+            Err(_) => return serde_json::json!({"ok":false,"status":"registry_unavailable"}),
+        }
+    }
     // A plan that already waits or is being built is the answer: a second
     // request must not start more walks (found on 2026-10-25).
     if let (Some(scenario_id), Some(revision), Ok(store)) = (
@@ -2668,6 +2701,13 @@ fn batch_from_plan(
         )
         .map_err(|_| "plan_unavailable")?;
     let mut registry = Registry::open(&paths.registry).map_err(|_| "registry_unavailable")?;
+    if registry
+        .archive_options(&reference.scenario_id, reference.revision)
+        .map_err(|_| "registry_unavailable")?
+        .is_some()
+    {
+        return Err("archive_use_run");
+    }
     let actions = executable_actions(&registry, &reference)?;
     let batch = registry
         .begin_scenario_create_batch(&reference)
@@ -3326,6 +3366,12 @@ fn run_pool(paths: &WorkerPaths, queue: std::collections::VecDeque<PoolItem>, th
 }
 
 fn run_pool_item(paths: &WorkerPaths, item: &PoolItem) {
+    #[cfg(feature = "ui-test-fixtures")]
+    if let Ok(delay) = std::env::var("QADREN_TEST_BATCH_CHILD_DELAY_MS") {
+        if let Ok(milliseconds) = delay.parse::<u64>() {
+            thread::sleep(Duration::from_millis(milliseconds.min(10_000)));
+        }
+    }
     if let Some(connection) = &item.ispmanager {
         if still_due(paths, &item.child) {
             run_ispmanager_batch_child(paths, &item.child, connection);
@@ -3771,17 +3817,28 @@ fn stop_scenario_run(paths: &WorkerPaths, request: &Request) -> serde_json::Valu
         Ok(None) => return serde_json::json!({"ok": true, "status": "no_active_run"}),
         Err(_) => return serde_json::json!({"ok": false, "status": "registry_unavailable"}),
     };
-    let stopped = match (run.state.as_str(), run.batch_id.as_deref()) {
-        ("executing", Some(batch)) => registry
-            .request_scenario_create_batch_cancellation(batch)
-            .is_ok(),
-        _ => finish_run(&registry, &run, "cancelled", Some("stopped_by_user")).is_ok(),
+    let archived = match registry.archive_options(&run.scenario.scenario_id, run.scenario.revision)
+    {
+        Ok(options) => options.is_some(),
+        Err(_) => return serde_json::json!({"ok": false, "status": "registry_unavailable"}),
+    };
+    let stopped = if archived {
+        registry
+            .set_scenario_run_waiting(&run.id, Some("archive_stop_requested"))
+            .is_ok()
+    } else {
+        match (run.state.as_str(), run.batch_id.as_deref()) {
+            ("executing", Some(batch)) => registry
+                .request_scenario_create_batch_cancellation(batch)
+                .is_ok(),
+            _ => finish_run(&registry, &run, "cancelled", Some("stopped_by_user")).is_ok(),
+        }
     };
     drop(registry);
     if !stopped {
         return serde_json::json!({"ok": false, "status": "registry_unavailable"});
     }
-    if run.state == "planning" {
+    if run.state == "planning" && !archived {
         let _ = finish_run_job(paths, &run.id);
     }
     serde_json::json!({"ok": true, "status": "stop_requested", "run": run.id})
@@ -4289,6 +4346,16 @@ fn respond(stream: &mut UnixStream, response: &Response<'_>) {
 }
 
 fn handle_client(mut stream: UnixStream, paths: &WorkerPaths, stop: &mut bool) {
+    // Accepted sockets can inherit O_NONBLOCK on macOS. A client can send
+    // after accept, or split its JSON across writes. Bound that wait instead
+    // of treating an initial WouldBlock as a disconnected client.
+    let timeout = Some(Duration::from_millis(500));
+    if stream.set_nonblocking(false).is_err()
+        || stream.set_read_timeout(timeout).is_err()
+        || stream.set_write_timeout(timeout).is_err()
+    {
+        return;
+    }
     let request = {
         let mut line = String::new();
         let mut reader = BufReader::new(&stream);
@@ -4929,7 +4996,7 @@ fn main() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(debug_assertions, feature = "ui-test-fixtures")))]
 mod tests {
     use super::*;
     use chrono::{Datelike, Timelike};
@@ -5006,8 +5073,10 @@ mod tests {
         // the socket directory. A loaded macOS host can need more than one
         // second for that setup. Polling the real socket keeps the test tied to
         // the public readiness boundary instead of to thread scheduling.
+        // A filesystem entry can appear between bind(2) and listen(2); only
+        // a successful connection proves that requests can be accepted.
         for _ in 0..500 {
-            if socket.exists() {
+            if UnixStream::connect(socket).is_ok() {
                 return true;
             }
             thread::sleep(Duration::from_millis(10));
@@ -6149,6 +6218,37 @@ mod tests {
             "worker_socket_path_unsafe"
         );
         assert_eq!(fs::read(&socket).unwrap(), b"not a socket");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ipc_accepts_a_request_arriving_after_accept_in_multiple_writes() {
+        let root = root("fragmented-ipc");
+        let paths = WorkerPaths {
+            socket: root.join("worker.sock"),
+            registry: root.join("registry.sqlite3"),
+            jobs: root.join("jobs.sqlite3"),
+        };
+        let (mut client, server) = UnixStream::pair().unwrap();
+        // macOS accepts a stream with the nonblocking listener's mode.
+        server.set_nonblocking(true).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (ready, wait) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            ready.send(()).unwrap();
+            handle_client(server, &paths, &mut false);
+        });
+        wait.recv().unwrap();
+        thread::sleep(Duration::from_millis(50));
+        client.write_all(b"{\"command\":").unwrap();
+        thread::sleep(Duration::from_millis(20));
+        client.write_all(b"\"status\"}\n").unwrap();
+        let mut response = String::new();
+        BufReader::new(client).read_line(&mut response).unwrap();
+        assert!(response.contains(r#""status":"running""#), "{response}");
+        handle.join().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 

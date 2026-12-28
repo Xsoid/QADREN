@@ -12,11 +12,13 @@ import ApplicationServices
 //   alert WINDOW LABEL               AXPress a button of the open alert only
 //   select WINDOW LABEL              select the List or sidebar row with LABEL
 //   set WINDOW ROLE LABEL VALUE      set the AX value of a text field
+//   confirm WINDOW ROLE LABEL        commit an editable control through AX
 //   wait WINDOW ROLE LABEL [SECONDS] wait until a match exists
 //   gone WINDOW ROLE LABEL [SECONDS] wait until no match exists
 //   close WINDOW                     press the window close button
 //   pick WINDOW POPUP INDEX ITEM     choose ITEM in the INDEX-th popup menu with label POPUP
 //   within WINDOW ANCHOR ROLE LABEL  press LABEL in the nearest container that shows ANCHOR
+//   within-gone WINDOW ANCHOR ROLE LABEL  require LABEL to be absent from ANCHOR's group
 //   date WINDOW INDEX SECONDS        set the INDEX-th date field to now + SECONDS
 //   activate                         bring the app under test to the front
 //   toggle WINDOW ANCHOR             press the switch or checkbox nearest to ANCHOR
@@ -52,9 +54,13 @@ func children(_ element: AXUIElement) -> [AXUIElement] {
 }
 
 func window(_ name: String) -> AXUIElement? {
-    let windows = attribute(application, kAXWindowsAttribute) as? [AXUIElement] ?? []
+    let listed = attribute(application, kAXWindowsAttribute) as? [AXUIElement] ?? []
+    let nested = descendants(application).filter { role($0) == "AXWindow" }
+    let windows = listed + nested
     return windows.first {
-        attribute($0, kAXTitleAttribute) as? String == name || attribute($0, "AXIdentifier") as? String == name
+        let title = attribute($0, kAXTitleAttribute) as? String
+        let identifier = attribute($0, "AXIdentifier") as? String
+        return title == name || identifier == name || (name == "Настройки" && identifier == "scenario-settings")
     }
 }
 
@@ -104,9 +110,51 @@ func poll(seconds: Double, _ condition: () -> Bool) -> Bool {
 let command = arguments[2]
 let rest = Array(arguments.dropFirst(3))
 switch command {
+case "resize":
+    var size = CGSize(width: Double(rest[1])!, height: Double(rest[2])!)
+    let value = AXValueCreate(.cgSize, &size)!
+    guard AXUIElementSetAttributeValue(requireWindow(rest[0]), kAXSizeAttribute as CFString, value) == .success else { fail("window resize failed") }
+case "reveal":
+    guard let control = matches(in: requireWindow(rest[0]), role: rest[1], label: rest[2]).first else { fail("control not found") }
+    AXUIElementSetAttributeValue(control, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    _ = AXUIElementPerformAction(control, "AXScrollToVisible" as CFString)
+    var ancestor = control
+    while let parent = attribute(ancestor, kAXParentAttribute) {
+        ancestor = parent as! AXUIElement
+        if role(ancestor) == "AXScrollArea",
+           let raw = attribute(ancestor, kAXVerticalScrollBarAttribute) {
+            let bar = raw as! AXUIElement
+            guard AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: 1.0)) == .success else { fail("scroll failed") }
+            break
+        }
+        if role(ancestor) == "AXWindow" { break }
+    }
+
+case "capture":
+    guard let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]],
+          let window = windows.first(where: { ($0[kCGWindowOwnerPID as String] as? Int32) == pid && ($0[kCGWindowName as String] as? String) == rest[0] }),
+          let number = window[kCGWindowNumber as String] as? UInt32 else { fail("capture window not found") }
+    usleep(300_000)
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+    process.arguments = ["-x", "-l", String(number), rest[1]]
+    try process.run()
+    process.waitUntilExit()
+    guard process.terminationStatus == 0 else { fail("window capture unavailable") }
+case "enabled":
+    let found = matches(in: requireWindow(rest[0]), role: rest[1], label: rest[2])
+    guard let control = found.first else { fail("control not found: " + rest[2]) }
+    let expected = rest[3] == "true"
+    guard poll(seconds: 5, { (attribute(control, kAXEnabledAttribute) as? Bool == true) == expected }) else {
+        fail("unexpected enabled state: " + rest[2])
+    }
 case "dump":
     dump(requireWindow(rest[0]), depth: 0)
 case "menu":
+    guard NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateAllWindows]) == true else {
+        fail("cannot activate the app under test")
+    }
+    usleep(500_000)
     guard let bar = attribute(application, kAXMenuBarAttribute) else { fail("menu bar unavailable") }
     let menuBar = bar as! AXUIElement
     guard let top = children(menuBar).first(where: { label($0).contains(rest[0]) }),
@@ -121,7 +169,9 @@ case "press":
     press(found[index])
 case "alert":
     // SwiftUI alert buttons carry the AppKit identifier `action-button-N`.
-    let buttons = matches(in: requireWindow(rest[0]), role: "AXButton", label: rest[1]).filter {
+    // While an alert is being presented, AppKit can briefly omit its parent
+    // window from AXWindows. Search the already PID-scoped application tree.
+    let buttons = matches(in: application, role: "AXButton", label: rest[1]).filter {
         (attribute($0, "AXIdentifier") as? String)?.hasPrefix("action-button") == true
     }
     guard let button = buttons.first else { fail("alert button not found: \(rest[1])") }
@@ -129,7 +179,7 @@ case "alert":
     // result can be an error. The closed alert is the proof of the press.
     _ = AXUIElementPerformAction(button, kAXPressAction as CFString)
     let closed = poll(seconds: 5) {
-        matches(in: requireWindow(rest[0]), role: "AXButton", label: rest[1]).allSatisfy {
+        matches(in: application, role: "AXButton", label: rest[1]).allSatisfy {
             (attribute($0, "AXIdentifier") as? String)?.hasPrefix("action-button") != true
         }
     }
@@ -152,11 +202,20 @@ case "set":
     guard AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, rest[3] as CFString) == .success else {
         fail("value change failed: \(rest[2])")
     }
+case "confirm":
+    guard let field = matches(in: requireWindow(rest[0]), role: rest[1], label: rest[2]).first else {
+        fail("field not found: \(rest[2])")
+    }
+    let result = AXUIElementPerformAction(field, "AXConfirm" as CFString)
+    guard result == .success else { fail("AXConfirm returned \(result.rawValue)") }
 case "wait", "gone":
-    let seconds = rest.count > 3 ? Double(rest[3])! : 10
+    let seconds = rest.count > 3 ? Double(rest[3])! : 30
     let expectPresent = command == "wait"
     let passed = poll(seconds: seconds) {
-        guard let root = window(rest[0]) else { return !expectPresent }
+        guard let root = window(rest[0]) else {
+            if expectPresent { fail("window not found: \(rest[0])") }
+            return true
+        }
         return matches(in: root, role: rest[1], label: rest[2]).isEmpty != expectPresent
     }
     guard passed else { fail("\(command) timed out for \(rest[1]) '\(rest[2])'") }
@@ -192,6 +251,20 @@ case "within":
         if role(container) == "AXWindow" { break }
     }
     fail("\(rest[2]) '\(rest[3])' not found near '\(rest[1])'")
+case "within-gone":
+    let root = requireWindow(rest[0])
+    guard let anchor = descendants(root).first(where: { label($0) == rest[1] || label($0).hasPrefix(rest[1] + " |") }) else {
+        fail("anchor not found: \(rest[1])")
+    }
+    var container = anchor
+    while role(container) != "AXGroup", let parent = attribute(container, kAXParentAttribute) {
+        container = parent as! AXUIElement
+        if role(container) == "AXWindow" { break }
+    }
+    guard role(container) == "AXGroup" else { fail("group not found near '\(rest[1])'") }
+    guard matches(in: container, role: rest[2], label: rest[3]).isEmpty else {
+        fail("\(rest[2]) '\(rest[3])' exists near '\(rest[1])'")
+    }
 case "date":
     let fields = descendants(requireWindow(rest[0])).filter { role($0) == "AXDateTimeArea" }
     let index = Int(rest[1])!

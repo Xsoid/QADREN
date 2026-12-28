@@ -60,7 +60,7 @@ struct ScenarioWidgetSnapshot: Equatable {
     var twoWay = false
     /// A Backup/export run with databases and no files: its "planning" is
     /// the database dump.
-    var databasesOnly = false
+    var usesObjectRun = false
     var enabled = false
     var found = false
     var run: ScenarioRunState?
@@ -100,6 +100,7 @@ struct ScenarioWidgetSnapshot: Equatable {
             case "ftp": "FTP"
             case "accounts": "Лимиты"
             case "php": "PHP"
+            case "archive": "Архив"
             default: category
             }
         }
@@ -200,7 +201,7 @@ struct ScenarioWidgetSnapshot: Equatable {
         let left = endpoint(entry.left_connection_id, entry.left_root, selected: reversed ? 0 : selected)
         let right = endpoint(entry.right_connection_id, entry.right_root, selected: reversed ? selected : 0)
         snapshot.twoWay = entry.direction == "bidirectional"
-        snapshot.databasesOnly = entry.databasesOnly
+        snapshot.usesObjectRun = entry.usesObjectRun
         if entry.isBackup {
             let included = entry.resources.filter { $0.rule == "include" }
             snapshot.subsystems = ["databases", "cron", "dns", "mail", "sites", "ssl", "ftp", "accounts", "php"].compactMap { category in
@@ -210,6 +211,9 @@ struct ScenarioWidgetSnapshot: Equatable {
                 }
                 let count = included.filter { $0.category == category }.count
                 return count > 0 ? ScenarioWidgetSnapshot.Subsystem(category: category, count: count) : nil
+            }
+            if entry.archiveEnabled {
+                snapshot.subsystems = [.init(category: "archive", count: 1)]
             }
         }
         (snapshot.from, snapshot.to) = reversed ? (right, left) : (left, right)
@@ -306,6 +310,33 @@ final class ScenarioWidgetFeed: ObservableObject {
     }
 }
 
+extension WorkerArchiveProgress {
+    var headline: String {
+        switch stage {
+        case "scan": "Обход сервера"
+        case "files": "Файлы архива"
+        case "objects": "Базы и настройки"
+        case "publish": "Запись томов"
+        case "finalize": "Завершение"
+        default: "Подготовка архива"
+        }
+    }
+    var detail: String {
+        switch stage {
+        case "scan": "Просмотрено объектов: \(completed). Общий объём ещё определяется."
+        case "files": "Проверка и упаковка файлов. Процент относится к этому этапу."
+        case "objects": "Экспортировано объектов: \(completed) из \(total ?? 0)."
+        case "publish": "Запись и проверка томов. Процент относится к этому этапу."
+        case "finalize": "Проверка манифеста и очистка временных файлов."
+        default: "Подключение к источнику и подготовка архива."
+        }
+    }
+    var accessibilityText: String {
+        guard let fraction else { return "\(headline). \(detail)" }
+        return "\(headline): \(Int((fraction * 100).rounded(.down))) процентов. \(detail)"
+    }
+}
+
 /// The stage of the Scenario: what the large status line says.
 struct ScenarioStage: Equatable {
     /// Colors the frame. Only a failed run or a required user action does
@@ -339,10 +370,14 @@ struct ScenarioStage: Equatable {
             }
             let trigger = active.trigger == "schedule" ? "по расписанию" : "вручную"
             if let progress = snapshot.databaseProgress {
+                if let archive = progress.archive {
+                    return ScenarioStage(frame: .active, tone: .active, headline: archive.headline, detail: archive.detail, active: true, moving: true)
+                }
                 let base = progress.total > 1 ? "база \(progress.index) из \(progress.total)" : "база"
                 let detail = switch progress.stage {
                 case "cleanup": "Очистка папки files: файлы не выбраны."
                 case "publish": "Дамп готов: \(base) записывается в копию."
+                case "archive": "Сборка и проверка многотомного архива. Предыдущий комплект сохраняется до завершения записи."
                 default: progress.bytes > 0
                     ? "Дамп: \(base), получено \(ByteCountFormatter.string(fromByteCount: Int64(clamping: progress.bytes), countStyle: .file))."
                     : "Дамп: \(base), подключение к серверу."
@@ -350,6 +385,7 @@ struct ScenarioStage: Equatable {
                 let headline = switch progress.stage {
                 case "cleanup": "Очистка"
                 case "settings": "Настройки"
+                case "archive": "Архивирование"
                 default: "Копия базы"
                 }
                 let position = progress.total > 1 ? " \(progress.index) из \(progress.total)" : ""
@@ -367,7 +403,7 @@ struct ScenarioStage: Equatable {
                 let text = progress.stage == "settings" ? settingsText : detail
                 return ScenarioStage(frame: .active, tone: .active, headline: headline, detail: text, active: true, moving: true)
             }
-            if active.state == "planning" && snapshot.databasesOnly {
+            if active.state == "planning" && snapshot.usesObjectRun {
                 return ScenarioStage(frame: .active, tone: .active, headline: "Копия", detail: "Базы и настройки хостинга, запуск \(trigger).", active: true, moving: true)
             }
             if active.state == "planning" {
@@ -477,7 +513,7 @@ struct ScenarioRunResult: Equatable {
                 let text = changed == 0
                     ? "Объекты сохранены, изменений не было."
                     : "Объекты сохранены, изменилось: \(changed)."
-                return ScenarioRunResult(files: nil, short: text, note: snapshot.databasesOnly ? text : nil, noteTone: nil)
+                return ScenarioRunResult(files: nil, short: text, note: snapshot.usesObjectRun ? text : nil, noteTone: nil)
             }
             let text = "Изменений не было."
             return ScenarioRunResult(files: nil, short: text, note: text, noteTone: nil)
@@ -570,13 +606,17 @@ struct ScenarioWidget<Actions: View>: View {
                 // A run without files counts its objects: databases, Cron,
                 // DNS zones, and mail domains.
                 let objects = snapshot.objectCounts
-                let objectRing = snapshot.databasesOnly && objects.total > 0
+                let objectRing = snapshot.usesObjectRun && objects.total > 0
                     && (snapshot.run?.active != nil || result != nil)
+                let archive = snapshot.databaseProgress?.archive
+                let ordinaryTotal: Int? = objectRing ? Optional(objects.total) : (nothingToDo ? Optional(0) : files?.total)
+                let archiveTotal: Int? = archive?.fraction.map { _ in 10_000 }
                 QDCyberRing(
-                    total: objectRing ? objects.total : nothingToDo ? 0 : files?.total,
-                    done: objectRing ? objects.done : files?.copied ?? 0,
-                    failed: objectRing ? objects.failed : files?.errors ?? 0,
-                    size: compact ? 84 : 104, active: stage.moving, stalled: feed.stalledMinutes != nil
+                    total: archive != nil ? archiveTotal : ordinaryTotal,
+                    done: archive != nil ? Int((archive?.fraction ?? 0) * 10_000) : objectRing ? objects.done : files?.copied ?? 0,
+                    failed: archive != nil ? 0 : objectRing ? objects.failed : files?.errors ?? 0,
+                    size: compact ? 84 : 104, active: stage.moving, stalled: feed.stalledMinutes != nil,
+                    accessibilityText: archive?.accessibilityText, showCounts: archive == nil
                 )
                 VStack(alignment: .leading, spacing: 4) {
                     QDCyberHeadline(text: stage.headline, color: stage.tone.cyberColor(for: colorScheme), size: compact ? 24 : 28)
