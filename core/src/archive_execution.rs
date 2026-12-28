@@ -731,6 +731,7 @@ fn manifest_bytes(publication: &ArchivePublication) -> Result<Vec<u8>> {
         "format": "qadren-backup-archive/1", "scenario_id": publication.scenario_id, "revision": publication.revision,
         "archive_format": publication.archive.format, "volume_bytes": publication.archive.volume_bytes,
         "volumes": volumes, "members": publication.archive.members,
+        "omissions": publication.archive.omissions,
         "restore": "Concatenate volumes in manifest order, then extract the resulting tar.gz. All volumes are required."
     })).map_err(|_| "archive_manifest_failed")
 }
@@ -1063,6 +1064,49 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&self.directory);
         }
+    }
+
+    #[test]
+    fn published_manifest_discloses_typed_omissions() {
+        let fixture = Fixture::new(DeletionMode::Simple);
+        let run = fixture.run();
+        let outcome = ArchiveRun {
+            registry_path: &fixture.registry,
+            jobs_path: &fixture.jobs,
+            run: &run,
+        }
+        .execute(
+            |archive, _| {
+                archive
+                    .omit(
+                        "files/link",
+                        crate::archive::ArchiveOmissionKind::Symlink,
+                        crate::archive::ArchiveOmissionReason::SymbolicLinkNotFollowed,
+                    )
+                    .map_err(|_| "archive_input_failed")?;
+                archive
+                    .append(
+                        "files/keep",
+                        4,
+                        &format!("{:x}", md5::compute(b"keep")),
+                        &mut &b"keep"[..],
+                    )
+                    .map_err(|_| "archive_input_failed")
+            },
+            &|| true,
+        )
+        .unwrap();
+        assert_eq!(outcome, ArchiveOutcome::Published);
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&manifest_bytes(&fixture.publication(&run)).unwrap()).unwrap();
+        assert_eq!(
+            manifest["omissions"],
+            serde_json::json!([{
+                "path": "files/link",
+                "kind": "symlink",
+                "reason": "symbolic_link_not_followed"
+            }])
+        );
     }
 
     #[test]

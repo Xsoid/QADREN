@@ -1,5 +1,5 @@
 use super::*;
-use qadren_core::archive::ArchiveProgress;
+use qadren_core::archive::{ArchiveOmission, ArchiveProgress};
 use qadren_core::archive_execution::{ArchiveOutcome, ArchiveRun};
 use qadren_core::ispmanager_archive::ArchiveSource;
 
@@ -121,6 +121,12 @@ fn record_result(
         Err("stopped_by_user") => ("cancelled", Some("stopped_by_user")),
         Err(error) => ("failed", Some(error)),
     };
+    if let Some(publication) = registry
+        .archive_publication(&run.id)
+        .map_err(|_| "registry_unavailable")?
+    {
+        record_omissions(registry, run, &publication.archive.omissions)?;
+    }
     registry
         .record_backup_object_result(
             &run.id,
@@ -140,6 +146,30 @@ fn record_result(
             },
         )
         .map_err(|_| "registry_unavailable")
+}
+
+fn record_omissions(
+    registry: &Registry,
+    run: &ScenarioRun,
+    omissions: &[ArchiveOmission],
+) -> Result<(), &'static str> {
+    for omission in omissions {
+        registry
+            .record_backup_object_result(
+                &run.id,
+                &BackupObjectResult {
+                    category: format!("archive_omission_{}", omission.kind.as_str()),
+                    provider_id: omission.path.clone(),
+                    result: "unchanged".into(),
+                    error: Some(omission.reason.as_str().into()),
+                    bytes: None,
+                    md5: None,
+                    finished_at: unix_now(),
+                },
+            )
+            .map_err(|_| "registry_unavailable")?;
+    }
+    Ok(())
 }
 
 fn set_progress(run: &ScenarioRun, progress: ArchiveProgress) {
@@ -333,5 +363,60 @@ mod tests {
         assert_eq!(results[0].category, "archive");
         assert_eq!(results[0].provider_id, "files/message");
         assert_eq!(results[0].error.as_deref(), Some("archive_source_missing"));
+
+        registry
+            .finish_scenario_run(&next, "failed", Some("archive_source_missing"))
+            .unwrap();
+        let final_id = registry.begin_manual_planning_run(&run.scenario).unwrap();
+        let final_run = registry.scenario_run(&final_id).unwrap().unwrap();
+        registry
+            .prepare_archive_publication(&qadren_core::registry::ArchivePublication {
+                run_id: final_id.clone(),
+                scenario_id: final_run.scenario.scenario_id.clone(),
+                revision: final_run.scenario.revision,
+                root_identity: "test-root".into(),
+                staging: "test-staging".into(),
+                set_directory: Some("2026-12-28_20-00-00Z".into()),
+                destination_versions: std::collections::BTreeMap::new(),
+                archive: qadren_core::archive::CompleteArchive {
+                    format: "tar+gzip+split/1".into(),
+                    volume_bytes: 1_048_576,
+                    volumes: vec![],
+                    members: vec![],
+                    omissions: vec![
+                        qadren_core::archive::ArchiveOmission {
+                            path: "files/link".into(),
+                            kind: qadren_core::archive::ArchiveOmissionKind::Symlink,
+                            reason:
+                                qadren_core::archive::ArchiveOmissionReason::SymbolicLinkNotFollowed,
+                        },
+                        qadren_core::archive::ArchiveOmission {
+                            path: "files/socket".into(),
+                            kind: qadren_core::archive::ArchiveOmissionKind::Special,
+                            reason:
+                                qadren_core::archive::ArchiveOmissionReason::SpecialFileUnsupported,
+                        },
+                    ],
+                },
+                published: false,
+                cleaned: false,
+                retiring: false,
+            })
+            .unwrap();
+        record_result(&registry, &final_run, Ok(ArchiveOutcome::Published), None).unwrap();
+        let results = registry.backup_object_results(&final_id).unwrap();
+        assert!(results.iter().any(|result| {
+            result.category == "archive_omission_symlink"
+                && result.provider_id == "files/link"
+                && result.error.as_deref() == Some("symbolic_link_not_followed")
+        }));
+        assert!(results.iter().any(|result| {
+            result.category == "archive_omission_special"
+                && result.provider_id == "files/socket"
+                && result.error.as_deref() == Some("special_file_unsupported")
+        }));
+        assert!(results
+            .iter()
+            .any(|result| result.category == "archive" && result.result == "updated"));
     }
 }

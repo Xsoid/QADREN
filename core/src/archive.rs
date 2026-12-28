@@ -282,12 +282,53 @@ pub struct ArchiveMember {
     pub md5: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveOmissionKind {
+    Symlink,
+    Special,
+}
+
+impl ArchiveOmissionKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Symlink => "symlink",
+            Self::Special => "special",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveOmissionReason {
+    SymbolicLinkNotFollowed,
+    SpecialFileUnsupported,
+}
+
+impl ArchiveOmissionReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SymbolicLinkNotFollowed => "symbolic_link_not_followed",
+            Self::SpecialFileUnsupported => "special_file_unsupported",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveOmission {
+    pub path: String,
+    pub kind: ArchiveOmissionKind,
+    pub reason: ArchiveOmissionReason,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompleteArchive {
     pub format: String,
     pub volume_bytes: u64,
     pub volumes: Vec<Volume>,
     pub members: Vec<ArchiveMember>,
+    #[serde(default)]
+    pub omissions: Vec<ArchiveOmission>,
 }
 
 /// Deterministic TAR/GZIP with a byte-split volume stream. Restore by
@@ -297,7 +338,9 @@ pub struct ArchiveBuilder {
     tar: tar::Builder<flate2::write::GzEncoder<VolumeWriter>>,
     volume_bytes: u64,
     names: BTreeSet<String>,
+    omission_names: BTreeSet<String>,
     members: Vec<ArchiveMember>,
+    omissions: Vec<ArchiveOmission>,
     failed: bool,
 }
 
@@ -311,9 +354,36 @@ impl ArchiveBuilder {
             tar: tar::Builder::new(gzip),
             volume_bytes,
             names: BTreeSet::new(),
+            omission_names: BTreeSet::new(),
             members: Vec::new(),
+            omissions: Vec::new(),
             failed: false,
         })
+    }
+
+    pub fn omit(
+        &mut self,
+        path: &str,
+        kind: ArchiveOmissionKind,
+        reason: ArchiveOmissionReason,
+    ) -> io::Result<()> {
+        if self.failed {
+            return Err(invalid("archive input failed"));
+        }
+        let name = crate::scenario_planner::name_key(path);
+        if !valid_archive_path(path)
+            || self.names.contains(&name)
+            || !self.omission_names.insert(name)
+        {
+            self.failed = true;
+            return Err(invalid("invalid or ambiguous archive omission"));
+        }
+        self.omissions.push(ArchiveOmission {
+            path: path.to_owned(),
+            kind,
+            reason,
+        });
+        Ok(())
     }
 
     pub fn append(
@@ -354,14 +424,12 @@ impl ArchiveBuilder {
         input: &mut impl Read,
         directory: bool,
     ) -> io::Result<()> {
-        if path.contains(|c: char| c.is_control() || c == '\\')
-            || path.split('/').next().is_some_and(|p| p.contains(':'))
-            || path
-                .split('/')
-                .any(|p| p.is_empty() || p == "." || p == "..")
+        let name = crate::scenario_planner::name_key(path);
+        if !valid_archive_path(path)
             || md5.len() != 32
             || !md5.bytes().all(|c| c.is_ascii_hexdigit())
-            || !self.names.insert(crate::scenario_planner::name_key(path))
+            || self.omission_names.contains(&name)
+            || !self.names.insert(name)
         {
             return Err(invalid("invalid or ambiguous archive member"));
         }
@@ -409,8 +477,17 @@ impl ArchiveBuilder {
             volume_bytes: self.volume_bytes,
             volumes,
             members: self.members,
+            omissions: self.omissions,
         })
     }
+}
+
+fn valid_archive_path(path: &str) -> bool {
+    !path.contains(|c: char| c.is_control() || c == '\\')
+        && !path.split('/').next().is_some_and(|p| p.contains(':'))
+        && !path
+            .split('/')
+            .any(|p| p.is_empty() || p == "." || p == "..")
 }
 
 struct HashReader<'a, R> {
@@ -930,6 +1007,20 @@ mod tests {
         let hash = format!("{:x}", md5::compute(b""));
         archive.append("files/a", 0, &hash, &mut &b""[..]).unwrap();
         assert!(archive.append("files/A", 0, &hash, &mut &b""[..]).is_err());
+        assert!(archive.finish().is_err());
+
+        let fixture = Fixture::new();
+        let mut archive = ArchiveBuilder::new(&fixture.0, 64).unwrap();
+        archive
+            .omit(
+                "files/link",
+                ArchiveOmissionKind::Symlink,
+                ArchiveOmissionReason::SymbolicLinkNotFollowed,
+            )
+            .unwrap();
+        assert!(archive
+            .append("files/LINK", 0, &hash, &mut &b""[..])
+            .is_err());
         assert!(archive.finish().is_err());
     }
 }

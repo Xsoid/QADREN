@@ -3377,6 +3377,88 @@ impl Registry {
         }
     }
 
+    /// Persist the positive result of read-only reconciliation for one batch
+    /// child. The JobStore owns the proof; this Registry update repairs the
+    /// batch report and the finished Scenario Run without replaying an effect.
+    /// Repeating the hand-off is safe.
+    pub fn complete_reconciled_scenario_batch_child(&self, job_id: &str) -> Result<bool> {
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let batch_id: Option<String> = transaction
+            .query_row(
+                "SELECT batch_id FROM scenario_create_batch_children
+                 WHERE job_id=?1 AND state='unknown'",
+                [job_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(batch_id) = batch_id else {
+            return Ok(false);
+        };
+        transaction.execute(
+            "UPDATE scenario_create_batch_children
+             SET state='completed', next_retry_at=NULL, last_error=NULL
+             WHERE job_id=?1 AND state='unknown'",
+            [job_id],
+        )?;
+
+        let count = |state: &str| -> Result<i64> {
+            Ok(transaction
+                .query_row(
+                    "SELECT count FROM scenario_create_batch_counts
+                     WHERE batch_id=?1 AND state=?2",
+                    params![batch_id, state],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(0))
+        };
+        let pending = count("pending")?;
+        let unknown = count("unknown")?;
+        if pending == 0 && unknown == 0 {
+            let failed = count("failed")?;
+            let cancelled = count("cancelled")?;
+            let cancellation_requested: bool = transaction.query_row(
+                "SELECT cancellation_requested FROM scenario_create_batches WHERE id=?1",
+                [&batch_id],
+                |row| row.get(0),
+            )?;
+            let (state, error) = if failed > 0 {
+                ("failed", Some("items_failed"))
+            } else if cancelled > 0 || cancellation_requested {
+                ("cancelled", None)
+            } else {
+                ("completed", None)
+            };
+            transaction.execute(
+                "UPDATE scenario_runs SET state=?2, error=?3
+                 WHERE batch_id=?1 AND state='failed' AND error='items_unknown'",
+                params![batch_id, state, error],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    /// Return a bounded page of batch children whose effect is still UNKNOWN.
+    /// The Worker compares these IDs with the authoritative JobStore after a
+    /// restart or a partial reconciliation hand-off.
+    pub fn unknown_scenario_batch_child_job_ids(&self, limit: usize) -> Result<Vec<String>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.db.prepare_cached(
+            "SELECT job_id FROM scenario_create_batch_children INDEXED BY batch_children_due
+             WHERE state='unknown' LIMIT ?1",
+        )?;
+        let rows = statement
+            .query_map([limit as i64], |row| row.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Cancel every pending child of a batch whose stop the user requested, in
     /// one statement. A pending child has no Job yet, so nothing else changes.
     /// One update for each child took minutes for a large run (2026-11-04).
@@ -5998,6 +6080,61 @@ mod tests {
         ));
         // The connections stay; only the Scenario records are gone.
         assert_eq!(db.list().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn verified_reconciliation_corrects_unknown_batch_child_and_finished_run() {
+        let mut db = Registry::in_memory().unwrap();
+        let left = db.add("local_filesystem", "Left").unwrap();
+        let right = db.add("local_filesystem", "Right").unwrap();
+        let scenario = db
+            .create_scenario(
+                "Documents",
+                &left,
+                "/documents",
+                &right,
+                "/archive",
+                "left_to_right",
+            )
+            .unwrap();
+        let reference = ScenarioReference {
+            scenario_id: scenario.clone(),
+            revision: 1,
+        };
+        let receipt = db
+            .create_scenario_create_batch(&reference, &[("report.txt".into(), true)])
+            .unwrap();
+        let child = &receipt.children[0];
+        let run = db
+            .begin_manual_run(&reference, "plan", &receipt.id, 0)
+            .unwrap();
+        db.finish_scenario_create_batch_child(
+            &receipt.id,
+            &child.relative_path,
+            "unknown",
+            Some("outcome_unknown"),
+        )
+        .unwrap();
+        db.finish_scenario_run(&run, "failed", Some("items_unknown"))
+            .unwrap();
+
+        assert!(db
+            .complete_reconciled_scenario_batch_child(&child.job_id)
+            .unwrap());
+
+        let summary = db
+            .scenario_create_batch_summary(&receipt.id, unix_seconds())
+            .unwrap()
+            .unwrap();
+        assert_eq!((summary.completed, summary.unknown), (1, 0));
+        let corrected = db.latest_scenario_run(&scenario).unwrap().unwrap();
+        assert_eq!(
+            (corrected.state.as_str(), corrected.error),
+            ("completed", None)
+        );
+        assert!(!db
+            .complete_reconciled_scenario_batch_child(&child.job_id)
+            .unwrap());
     }
 
     #[test]

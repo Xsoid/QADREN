@@ -596,7 +596,7 @@ enum QADRENUserMessage {
         case "ispmanager_source_unavailable":
             "Не удалось прочитать данные сервера. Проверьте соединение и доступность источника."
         case "archive_source_special_file":
-            "Выбранный путь содержит символическую ссылку или специальный файл. Исключите его из копии."
+            "Выбранный путь проходит через символическую ссылку. QADREN не переходит по ссылкам; выберите путь без неё."
         case "archive_write_failed", "archive_staging_unavailable":
             "Не удалось подготовить архив. Проверьте доступность назначения и свободное место для старого архива, новых томов и временного дампа базы."
         case "archive_target_exists", "archive_root_changed", "archive_destination_changed", "archive_verification_failed":

@@ -369,6 +369,7 @@ fn dispatch_due(paths: &WorkerPaths) -> Result<(usize, usize), String> {
             &registry, &mut jobs,
         );
     }
+    reconcile_completed_scenario_batch_children(paths, &registry)?;
     reconcile_unknown_rule_deletes(paths);
     let staged = registry
         .stage_schedule_catch_up(through, overlap)
@@ -381,6 +382,32 @@ fn dispatch_due(paths: &WorkerPaths) -> Result<(usize, usize), String> {
     // A dispatched schedule slot is a new run.
     wake_runs();
     Ok((staged, dispatched))
+}
+
+/// Repair a partial reconciliation hand-off. A verified Job can become
+/// `completed` before its Registry batch report changes. This reads only a
+/// bounded UNKNOWN page and never repeats an adapter effect.
+fn reconcile_completed_scenario_batch_children(
+    paths: &WorkerPaths,
+    registry: &Registry,
+) -> Result<(), String> {
+    const PAGE: usize = 256;
+    let candidates = registry
+        .unknown_scenario_batch_child_job_ids(PAGE)
+        .map_err(|_| "registry_unavailable".to_string())?;
+    let jobs = JobStore::open(&paths.jobs).map_err(|_| "job_store_unavailable".to_string())?;
+    for job_id in candidates {
+        if jobs
+            .state(&job_id)
+            .map_err(|_| "job_store_unavailable".to_string())?
+            == Some(JobState::Completed)
+        {
+            registry
+                .complete_reconciled_scenario_batch_child(&job_id)
+                .map_err(|_| "registry_unavailable".to_string())?;
+        }
+    }
+    Ok(())
 }
 
 /// Reconcile UNKNOWN deletions made under a simple deletion rule (D-019).
@@ -614,18 +641,22 @@ fn reconcile_unknown_scenario_creates(
                 &destination_connection_id,
                 &job_id,
             );
-            if matches!(
-                reconcile_local_file_copy(
-                    &paths.jobs,
-                    &paths.registry,
-                    Path::new(destination_root),
-                    &destination_connection_id,
-                    &job_id,
-                ),
-                Ok(LocalFileCopyReconciliationStatus::Completed
-                    | LocalFileCopyReconciliationStatus::Existing(_))
+            match reconcile_local_file_copy(
+                &paths.jobs,
+                &paths.registry,
+                Path::new(destination_root),
+                &destination_connection_id,
+                &job_id,
             ) {
-                break;
+                Ok(LocalFileCopyReconciliationStatus::Completed)
+                | Ok(LocalFileCopyReconciliationStatus::Existing(JobState::Completed)) => {
+                    registry
+                        .complete_reconciled_scenario_batch_child(&job_id)
+                        .map_err(|_| "registry_unavailable".to_string())?;
+                    break;
+                }
+                Ok(LocalFileCopyReconciliationStatus::Existing(_)) => break,
+                _ => {}
             }
         }
     }
@@ -5991,7 +6022,7 @@ mod tests {
             registry: root.join("registry.sqlite3"),
             jobs: root.join("jobs.sqlite3"),
         };
-        let registry = Registry::open(&paths.registry).unwrap();
+        let mut registry = Registry::open(&paths.registry).unwrap();
         // One "This Mac" connection is the usual Release 1 layout.
         let mac = registry.add("local_filesystem", "This Mac").unwrap();
         let scenario = registry
@@ -6004,6 +6035,28 @@ mod tests {
                 "left_to_right",
             )
             .unwrap();
+        let reference = ScenarioReference {
+            scenario_id: scenario.clone(),
+            revision: 1,
+        };
+        let receipt = registry
+            .create_scenario_create_batch(&reference, &[("report.txt".into(), true)])
+            .unwrap();
+        let child = receipt.children[0].job_id.clone();
+        let run = registry
+            .begin_manual_run(&reference, "plan", &receipt.id, 0)
+            .unwrap();
+        registry
+            .finish_scenario_create_batch_child(
+                &receipt.id,
+                "report.txt",
+                "unknown",
+                Some("outcome_unknown"),
+            )
+            .unwrap();
+        registry
+            .finish_scenario_run(&run, "failed", Some("items_unknown"))
+            .unwrap();
         let identity = LocalFilesystem::open(&right_root)
             .unwrap()
             .root_identity()
@@ -6011,10 +6064,10 @@ mod tests {
         let root_identity = format!("unix:{}:{}", identity.device, identity.inode);
         {
             let mut store = JobStore::open(&paths.jobs).unwrap();
-            store.enqueue("crashed-copy", Some((&scenario, 1))).unwrap();
+            store.enqueue(&child, Some((&scenario, 1))).unwrap();
             store
                 .advance(
-                    "crashed-copy",
+                    &child,
                     JobState::Queued,
                     JobState::Running,
                     Confirmation::Confirmed(EvidenceLevel::Requested),
@@ -6022,7 +6075,7 @@ mod tests {
                 .unwrap();
             store
                 .prepare_bound_attempt_with_root_identity(
-                    "crashed-copy",
+                    &child,
                     "crashed-copy-attempt",
                     "local_copy_new",
                     &mac,
@@ -6034,13 +6087,20 @@ mod tests {
                 .unwrap();
         }
         // The next open applies the restart rule: running becomes UNKNOWN.
-        reconcile_unknown_scenario_creates(&paths, &registry).unwrap();
+        dispatch_and_advance(&paths).unwrap();
         assert_eq!(
-            JobStore::open(&paths.jobs)
-                .unwrap()
-                .state("crashed-copy")
-                .unwrap(),
+            JobStore::open(&paths.jobs).unwrap().state(&child).unwrap(),
             Some(JobState::Completed)
+        );
+        let summary = registry
+            .scenario_create_batch_summary(&receipt.id, unix_now())
+            .unwrap()
+            .unwrap();
+        assert_eq!((summary.completed, summary.unknown), (1, 0));
+        let corrected = registry.scenario_run(&run).unwrap().unwrap();
+        assert_eq!(
+            (corrected.state.as_str(), corrected.error),
+            ("completed", None)
         );
         assert_eq!(fs::read(right_root.join("report.txt")).unwrap(), b"payload");
         drop(registry);

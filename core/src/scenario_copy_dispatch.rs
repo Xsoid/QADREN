@@ -55,6 +55,7 @@ fn dispatch_one(
         },
         Confirmation::Confirmed(EvidenceLevel::MetadataVerified),
     )?;
+    registry.complete_reconciled_scenario_batch_child(&entry.job_id)?;
     jobs.mark_scenario_copy_baseline_dispatched(&entry.job_id)?;
     Ok(())
 }

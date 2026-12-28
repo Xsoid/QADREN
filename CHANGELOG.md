@@ -2,6 +2,36 @@
 
 Each GitHub Release uses the section of its version as the release description ([D-026](docs/decisions/D-026-github-releases.md)). Write each section in English and ASD-STE100 style. Do not put user content or account data in it.
 
+## [0.4.0] - 2026-12-28
+
+This pre-release adds multi-volume archive backups and faster Scenario planning.
+
+### Added
+
+- A Backup/export Scenario can store selected ISPmanager data as one TAR/GZIP stream that is split into volumes of a configured maximum size.
+- Archive retention can keep a configured number of previous complete copies, keep all complete copies, or keep only the current copy. QADREN never removes only part of a complete copy.
+- The Scenario editor has controls for the copy format, archive volume size, and archive retention.
+
+### Changed
+
+- The Worker can walk up to four Scenario snapshots at the same time. It keeps the Yandex Disk metadata limit for each connection.
+- A new weekly schedule starts with no selected day. The user must select each required day.
+
+### Fixed
+
+- A one-way Yandex Disk update did not always use the approved replacement protocol and the revision-bound source-wins confirmation.
+- An SMB remount changed the device number and caused QADREN to plan updates for unchanged files.
+- Removing a schedule could also remove a staged Job. QADREN now keeps the staged Job and disables only future slots.
+- After a verified reconciliation completed a file, the Scenario report could stay `UNKNOWN`. The Worker now repairs the report without repeating the file operation.
+- A symbolic link or special file inside a selected directory stopped the complete archive. QADREN now omits it without following it and records its path, type, and reason in the manifest and the local run results.
+
+### Known limitations
+
+- Only Apple silicon Macs with macOS 13 or later.
+- The app is not Developer ID signed and not notarized.
+- Yandex Disk and ISPmanager can be only a source.
+- iCloud is not supported.
+
 ## [0.3.0] - 2026-11-15
 
 This pre-release adds an ISPmanager 6 panel as a read-only backup source, a Daemons section in Settings, and lower CPU use in the monitoring panel.

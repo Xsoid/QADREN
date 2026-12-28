@@ -26,8 +26,8 @@ case "$ARCH" in
 esac
 [[ "${SKIP_BUILD:-0}" == "1" ]] || bash scripts/build-macos.sh >/dev/null
 
-BUNDLE_ID="dev.qadren.e2e.agent"
-LABEL="dev.qadren.e2e.worker"
+BUNDLE_ID="dev.qadren.e2e.agent.p$$"
+LABEL="dev.qadren.e2e.worker.p$$"
 DOMAIN="gui/$(id -u)"
 TEST_ROOT="$(cd "$(mktemp -d /tmp/qa.XXXXXX)" && pwd -P)"
 DATA="$TEST_ROOT/data"
@@ -45,9 +45,17 @@ DRIVER="$TEST_ROOT/settings-e2e-driver"
 REGTOOL="$TEST_ROOT/settings-e2e-registry"
 xcrun swiftc -O -target "$ARCH-apple-macos13.0" -framework AppKit -framework ApplicationServices \
   platform/macos/Tests/SettingsE2EDriver.swift -o "$DRIVER"
-xcrun swiftc -O -target "$ARCH-apple-macos13.0" -framework Foundation -framework Security \
-  platform/macos/QADREN/JobInventory.swift platform/macos/QADREN/WorkerIPC.swift \
-  platform/macos/QADREN/StorageRegistry.swift platform/macos/Tests/SettingsE2ERegistryTool.swift \
+# StorageRegistry uses app-level credential and provider types. Compile the
+# same source set as the Settings E2E helper, except for the app's own @main.
+REGTOOL_SOURCES=()
+for source in platform/macos/QADREN/*.swift platform/macos/QADREN/Widgets/*.swift; do
+  [[ "$source" == */QADRENApp.swift ]] || REGTOOL_SOURCES+=("$source")
+done
+xcrun swiftc -O -target "$ARCH-apple-macos13.0" \
+  -framework SwiftUI -framework AppKit -framework Foundation \
+  -framework ServiceManagement -framework NetFS -framework Network \
+  -framework UserNotifications -framework Security \
+  "${REGTOOL_SOURCES[@]}" platform/macos/Tests/SettingsE2ERegistryTool.swift \
   "$ROOT/core/target/$TARGET/release/libqadren_core.a" -o "$REGTOOL"
 
 APP_PID=""
@@ -61,11 +69,28 @@ wait_for() {
   for _ in $(seq 1 $((seconds * 5))); do "$@" && return 0; sleep 0.2; done
   "$@"
 }
+ensure_monitoring_window() {
+  "$DRIVER" "$APP_PID" dump monitoring >/dev/null 2>&1 && return 0
+  "$DRIVER" "$APP_PID" menu Window "Q.A.D.R.E.N. Контрольная панель" >/dev/null 2>&1 || return 1
+  wait_for 10 "$DRIVER" "$APP_PID" dump monitoring >/dev/null 2>&1
+}
+monitoring_has() {
+  ensure_monitoring_window && "$DRIVER" "$APP_PID" dump monitoring 2>/dev/null | grep -F "$1" >/dev/null
+}
+wait_monitoring_text() {
+  local text="$1" seconds="$2"
+  wait_for "$seconds" monitoring_has "$text"
+}
 worker_running() { [[ -n "$(worker_pid)" ]] && worker_status | grep -F '"status":"running"' >/dev/null; }
 launch_app() {
-  open -n -F --env "QADREN_DATA_ROOT=$DATA" "$@"
-  for _ in $(seq 1 50); do APP_PID="$(app_pid)"; [[ -n "$APP_PID" ]] && break; sleep 0.2; done
-  [[ -n "$APP_PID" ]] || fail "the app did not start"
+  local register_agent="$1"
+  QADREN_DATA_ROOT="$DATA" QADREN_REGISTER_AGENT="$register_agent" \
+    "$APP/Contents/MacOS/QADREN" -ApplePersistenceIgnoreState YES \
+    >"$TEST_ROOT/app.log" 2>&1 &
+  APP_PID=$!
+  wait_for 10 kill -0 "$APP_PID" || fail "the app did not start"
+  wait_for 10 "$DRIVER" "$APP_PID" activate >/dev/null 2>&1 || fail "the app did not activate"
+  wait_for 10 "$DRIVER" "$APP_PID" dump monitoring >/dev/null 2>&1 || fail "the monitoring window did not open"
 }
 quit_app() {
   osascript -e "tell application id \"$BUNDLE_ID\" to quit" >/dev/null 2>&1 || true
@@ -86,13 +111,13 @@ cleanup() {
 trap cleanup EXIT
 
 step "The app registers the bundled Worker as a LaunchAgent"
-launch_app --env QADREN_REGISTER_AGENT=1 "$APP" --args -ApplePersistenceIgnoreState YES
+launch_app 1
 if ! wait_for 30 worker_running; then
   "$DRIVER" "$APP_PID" dump monitoring 2>/dev/null | grep -E "Служба|Worker" >&2 || true
   fail "launchd did not start a responding Worker: $(launchctl print "$DOMAIN/$LABEL" 2>&1 | head -3)"
 fi
-"$DRIVER" "$APP_PID" wait monitoring AXStaticText "фоновая служба зарегистрирована" 15 || fail "the UI does not show the registered service"
-"$DRIVER" "$APP_PID" wait monitoring AXStaticText "Worker отвечает" 15 || fail "the UI does not see the Worker"
+wait_monitoring_text "Worker отвечает и выполняет расписания." 15 \
+  || fail "the UI does not show the registered and responding Worker"
 FIRST_PID="$(worker_pid)"
 echo "   launchd Worker pid $FIRST_PID"
 
@@ -148,6 +173,9 @@ if ! wait_for 240 test -f "$DST/after-quit.txt"; then
 fi
 cmp -s "$SRC/after-quit.txt" "$DST/after-quit.txt" || fail "scheduled bytes differ"
 [[ -z "$(app_pid)" ]] || fail "the app was started during the check"
+SCENARIO_ID="$(sqlite3 "$DATA/connections.sqlite3" "select id from scenarios where name='E2E agent'")"
+[[ "$(sqlite3 "$DATA/jobs.sqlite3" "select count(*) from jobs where scenario_id='$SCENARIO_ID' and state='completed'")" -ge 1 ]] \
+  || fail "the scheduled Scenario has no completed Job"
 
 step "launchd restarts the Worker after a crash"
 kill -9 "$FIRST_PID"
@@ -157,9 +185,10 @@ wait_for 20 worker_running || fail "the restarted Worker does not answer"
 echo "   restarted Worker pid $(worker_pid)"
 
 step "Reopened QADREN sees the Worker and the scheduled result"
-launch_app "$APP" --args -ApplePersistenceIgnoreState YES
-"$DRIVER" "$APP_PID" wait monitoring AXStaticText "Worker отвечает" 20 || fail "the reopened UI does not see the Worker"
-"$DRIVER" "$APP_PID" wait monitoring AXStaticText "Задания: Готово" 20 || fail "the reopened UI does not show the completed scheduled Jobs"
+launch_app 0
+wait_monitoring_text "Worker отвечает и выполняет расписания." 20 \
+  || fail "the reopened UI does not see the Worker"
+wait_monitoring_text "E2E agent" 20 || fail "the reopened UI does not show the scheduled Scenario"
 quit_app
 
 step "Unregister removes the service"

@@ -1,5 +1,5 @@
 //! Read-only ISPmanager inputs for the archive executor.
-use crate::archive::{ArchiveBuilder, ArchiveProgress};
+use crate::archive::{ArchiveBuilder, ArchiveOmissionKind, ArchiveOmissionReason, ArchiveProgress};
 use crate::archive_execution::Result;
 use crate::ispmanager::{self, Session, SiteOptions};
 use crate::ispmanager_execution::object_target;
@@ -403,15 +403,25 @@ fn append_files(
                 }
                 directories.push(path);
             }
-            _ => return Err("archive_source_special_file"),
+            "symlink" => archive
+                .omit(
+                    &archive_file_member(root, &path)?,
+                    ArchiveOmissionKind::Symlink,
+                    ArchiveOmissionReason::SymbolicLinkNotFollowed,
+                )
+                .map_err(|error| crate::archive::append_error_code(&error))?,
+            _ => archive
+                .omit(
+                    &archive_file_member(root, &path)?,
+                    ArchiveOmissionKind::Special,
+                    ArchiveOmissionReason::SpecialFileUnsupported,
+                )
+                .map_err(|error| crate::archive::append_error_code(&error))?,
         }
     }
     for path in &directories {
-        let relative = path
-            .strip_prefix(root.trim_end_matches('/'))
-            .ok_or("invalid_archive_selection")?;
         archive
-            .append_directory(&format!("files{relative}"))
+            .append_directory(&archive_file_member(root, path)?)
             .map_err(|error| crate::archive::append_error_code(&error))?;
     }
     let mut total = files
@@ -425,11 +435,7 @@ fn append_files(
         total: Some(total),
     });
     for (path, expected_size) in files {
-        let relative = path
-            .strip_prefix(root.trim_end_matches('/'))
-            .and_then(|p| p.strip_prefix('/'))
-            .ok_or("invalid_archive_selection")?;
-        let member = format!("files/{relative}");
+        let member = archive_file_member(root, &path)?;
         let input_error = |error| {
             failed_input(&member);
             error
@@ -478,6 +484,19 @@ fn append_files(
         }
     }
     Ok(())
+}
+
+fn archive_file_member(root: &str, path: &str) -> Result<String> {
+    let relative = path
+        .strip_prefix(root.trim_end_matches('/'))
+        .ok_or("invalid_archive_selection")?;
+    if relative.is_empty() {
+        return Ok("files".into());
+    }
+    if !relative.starts_with('/') {
+        return Err("invalid_archive_selection");
+    }
+    Ok(format!("files{relative}"))
 }
 
 fn included(path: &str, rules: &BTreeMap<&str, &BackupResource>) -> bool {
@@ -589,6 +608,20 @@ mod tests {
         progress: &dyn Fn(ArchiveProgress),
         failed_input: &dyn Fn(&str),
     ) -> Result<Vec<String>> {
+        Ok(
+            build_archive_with_observers(source, rules, progress, failed_input)?
+                .members
+                .into_iter()
+                .map(|member| member.path)
+                .collect(),
+        )
+    }
+    fn build_archive_with_observers(
+        source: &impl FileSource,
+        rules: &[BackupResource],
+        progress: &dyn Fn(ArchiveProgress),
+        failed_input: &dyn Fn(&str),
+    ) -> Result<crate::archive::CompleteArchive> {
         let root = std::env::temp_dir().join(format!(
             "qadren-archive-source-{}-{:?}",
             std::process::id(),
@@ -606,13 +639,7 @@ mod tests {
                 progress,
                 failed_input,
             )?;
-            Ok(archive
-                .finish()
-                .unwrap()
-                .members
-                .into_iter()
-                .map(|m| m.path)
-                .collect())
+            Ok(archive.finish().unwrap())
         })();
         std::fs::remove_dir_all(&root).unwrap();
         result
@@ -838,6 +865,45 @@ mod tests {
             )
             .unwrap(),
             vec!["files", "files/empty", "files/.hidden", "files/skip/yes"]
+        );
+    }
+    #[test]
+    fn nested_links_and_special_files_do_not_fail_the_archive() {
+        let source = Source(BTreeMap::from([
+            ("/home".into(), ("dir", vec![])),
+            ("/home/keep".into(), ("file", b"keep".to_vec())),
+            ("/home/link".into(), ("symlink", vec![])),
+            ("/home/socket".into(), ("other", vec![])),
+        ]));
+        let archive = build_archive_with_observers(
+            &source,
+            &[resource("/home", "dir", "include")],
+            &|_| {},
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            archive
+                .members
+                .iter()
+                .map(|member| member.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["files", "files/keep"]
+        );
+        assert_eq!(
+            archive.omissions,
+            vec![
+                crate::archive::ArchiveOmission {
+                    path: "files/link".into(),
+                    kind: ArchiveOmissionKind::Symlink,
+                    reason: ArchiveOmissionReason::SymbolicLinkNotFollowed,
+                },
+                crate::archive::ArchiveOmission {
+                    path: "files/socket".into(),
+                    kind: ArchiveOmissionKind::Special,
+                    reason: ArchiveOmissionReason::SpecialFileUnsupported,
+                },
+            ]
         );
     }
     #[test]
